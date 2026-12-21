@@ -231,8 +231,7 @@ class Scene:
             self.fg.alpha_composite(load(f'base scene/{n}.webp'))
         self.layers = {}
         self.cache = {}
-        self.mouth = {n: load(f'mounth/{n}.webp') for n in
-                      ('mounth_close_neitral', 'mounth_open_beauty', 'mounth_open_round', 'mounth_open_trapecia')}
+        self.mouth = {n: load(f'mounth/{n}.webp') for n in ('mounth_close_neitral', *MOUTH_SOFT, *MOUTH_LOUD)}
         self.board_window = (70, 360, 950, 762)   # inner picture area of board_news.webp
         self.boards = {'logo': self._board_logo()}
 
@@ -288,6 +287,12 @@ MOUTH_POS = {
     'public/head/head_right_high_turn.webp': (392, 668),
     'public/head/head_right_low_tilt.webp': (502, 655),
 }
+
+
+# mouth sheets (frames go from widest to smallest); quiet syllables use narrow shapes, loud ones wide
+MOUTH_SOFT = ['mounth_open_narrow', 'mounth_open_narrow_wider', 'mounth_open_oval_wide', 'mounth_open_lips_teeth']
+MOUTH_LOUD = ['mounth_open_beauty', 'mounth_open_round', 'mounth_open_trapecia', 'mounth_open_round_full',
+              'mounth_open_rect_teeth', 'mounth_open_mid_teeth', 'mounth_open_oval_black', 'mounth_open_trapecia_noteeth']
 
 
 def ease(t):
@@ -525,9 +530,9 @@ def render(ep_path, out_path):
         is_base_head = pose['head'][0] == base_head
         if lv > 0.18:
             if not was_open:
-                variant = random.choice(['mounth_open_beauty', 'mounth_open_round', 'mounth_open_trapecia'])
-            frame_idx = int(max(0, 7 - lv * 7))
-            sp = scene.mouth_sprite(variant, frame_idx)
+                variant = random.choice(MOUTH_SOFT if lv < 0.5 else MOUTH_LOUD)
+            n = scene.mouth[variant].width // 100
+            sp = scene.mouth_sprite(variant, int((1 - min(lv, 1)) * (n - 1)))
             im.alpha_composite(sp, (mpos[0] - sp.width // 2, mpos[1] - sp.height // 2))
             was_open = True
         else:
