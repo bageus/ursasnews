@@ -16,8 +16,9 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg espeak-ng fonts-inter
       - run: pip install pillow numpy
       - run: python3 video/test_render.py
-      - run: python3 video/render.py "${{ inputs.episode }}" -o out/episode.mp4
+      - run: python3 video/render.py "$EPISODE" -o out/episode.mp4
         env:
+          EPISODE: ${{ inputs.episode }}
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
       - uses: actions/upload-artifact@v4
         with:
