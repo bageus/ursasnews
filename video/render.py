@@ -6,7 +6,8 @@ Usage: python3 video/render.py video/sample/episode.json -o out/episode.mp4
 Scene layers, gesture commands (*right_arm_mid_welcom, *left_turn_head_mid, ...) and the
 Ursas Index states are the same as in the web MVP (js/app-config.js, app.js).
 """
-import argparse, base64, functools, json, os, urllib.request, math, random, re, subprocess, tempfile, wave
+from scipy import ndimage
+import argparse, base64, functools, json, os, urllib.request, math, random, re, subprocess, sys, tempfile, urllib.error, wave
 from pathlib import Path
 
 import numpy as np
@@ -33,8 +34,38 @@ def font(size, black=True):
     return ImageFont.load_default(size)
 
 
+@functools.lru_cache(maxsize=None)
+def media(path):
+    """News screenshot/picture, loaded once and capped at 1000 px wide (inserts are drawn at that width)."""
+    im = Image.open(path).convert('RGBA')
+    if im.width > 1000:
+        im = im.resize((1000, round(im.height * 1000 / im.width)), Image.LANCZOS)
+    g = np.array(im.convert('L'), dtype=np.int16)
+    # rows that are one flat colour bar a thin border: empty page space (ad slots, lazy images)
+    blank = (np.abs(g - np.median(g, 1, keepdims=True)) > 12).sum(1) < g.shape[1] // 100
+    keep = np.ones(len(g), bool)
+    run = 0
+    for y, b in enumerate(blank):  # squeeze every empty run to 40 px so the fly-over shows text, not white
+        run = run + 1 if b else 0
+        keep[y] = run <= 40
+    return im if keep.all() else Image.fromarray(np.array(im)[keep])
+
+
 def load(rel):
     return Image.open(PUB / rel).convert('RGBA')
+
+
+def despeckle(im, keep=0.01):
+    """Drop the cut-out debris around a layer: specks under `keep` of the largest piece and near-invisible
+    alpha haze, which shows up as dots and smudges once the camera zooms in."""
+    a = np.array(im)
+    alpha = a[..., 3]
+    alpha[alpha <= 8] = 0
+    lab, n = ndimage.label(alpha > 0, structure=np.ones((3, 3)))
+    if n > 1:
+        sizes = ndimage.sum_labels(np.ones_like(alpha), lab, range(1, n + 1))
+        alpha[np.isin(lab, 1 + np.nonzero(sizes < sizes.max() * keep)[0])] = 0
+    return Image.fromarray(a)
 
 
 def command_asset_map():
@@ -68,6 +99,9 @@ def ursas_index(news):
 
 # ---------------------------------------------------------------- speech
 
+SENTENCE_PAUSE = 0.25
+
+
 def parse_script(text):
     """Script -> chunks of speech split by pauses.
 
@@ -92,6 +126,13 @@ def parse_script(text):
                 cur['cmds'].append((len(' '.join(cur['words'])), name))
         else:
             cur['words'].append(tok)
+            nxt = toks[i + 1] if i + 1 < len(toks) else ''
+            # breathe after each sentence (not after abbreviations like U.S.) unless a pause is scripted
+            if re.search(r'[.?!]$', tok) and not re.fullmatch(r'(?:[A-Z]\.)+', tok) and nxt and \
+                    not nxt.startswith(('*speak_pause', '*pause')):
+                cur['pause_after'] = SENTENCE_PAUSE
+                chunks.append(cur)
+                cur = {'words': [], 'cmds': [], 'pause_after': 0.0}
         i += 1
     chunks.append(cur)
     # commands at the very start of a chunk that follows a pause belong to that pause
@@ -112,15 +153,18 @@ ACTIONS = {
     'think': [('head', 'public/head/head_left_mid_turn.webp'), ('right', 'public/arm/arm_right_high_head.webp')],
 }
 # mild gestures added automatically when a long stretch of speech has none
+AUTO_GESTURE_CHANCE = 0.45  # per sentence without a scripted gesture: lively, not twitchy
 AUTO_GESTURES = ['right_arm_mid_open', 'left_arm_mid', 'right_turn_head_low', 'left_turn_head_mid',
                  'right_arm_low_open', 'right_tilt_head_low', 'finger_show']
 
 
 def tts(text, path, voice):
     """Returns (pcm float32, rate, per-character start times or None)."""
-    key = os.environ.get('ELEVENLABS_API_KEY')
-    if key and voice.get('elevenlabs_voice_id'):
-        return tts_elevenlabs(text, voice, key)
+    if voice.get('elevenlabs_voice_id'):
+        try:  # key from ELEVENLABS_API_KEY, or injected by the cloud environment's network secret
+            return tts_elevenlabs(text, voice, os.environ.get('ELEVENLABS_API_KEY'))
+        except urllib.error.HTTPError as e:
+            print(f'ElevenLabs failed ({e.code} {e.read()[:200]!r}), falling back to espeak', file=sys.stderr)
     # fallback without a key: espeak-ng robot voice, timing is estimated from character share
     subprocess.run(['espeak-ng', '-v', voice.get('espeak', 'en-us+m3'), '-s', str(voice.get('wpm', 165)),
                     '-p', str(voice.get('pitch', 30)), '-w', str(path), text], check=True)
@@ -136,7 +180,8 @@ def tts_elevenlabs(text, voice, key):
            f"?output_format=pcm_{rate}")
     body = {'text': text, 'model_id': voice.get('model_id', 'eleven_multilingual_v2'),
             'voice_settings': voice.get('settings', {})}
-    req = urllib.request.Request(url, json.dumps(body).encode(), {'xi-api-key': key, 'Content-Type': 'application/json'})
+    headers = {'Content-Type': 'application/json', **({'xi-api-key': key} if key else {})}
+    req = urllib.request.Request(url, json.dumps(body).encode(), headers)
     with urllib.request.urlopen(req, timeout=120) as r:
         res = json.load(r)
     pcm = np.frombuffer(base64.b64decode(res['audio_base64']), dtype='<i2').astype(np.float32) / 32768
@@ -185,7 +230,7 @@ def cramer_card(w, h, call):
     img = Image.new('RGBA', (w, h), (18, 22, 40, 255))
     d = ImageDraw.Draw(img)
     act, tick = call['action'].upper(), call['ticker'].upper()
-    inv = 'SELL' if act == 'BUY' else 'SELL HARDER'
+    inv = 'SELL' if act in ('BUY', 'LIKES', 'OWN') else 'SELL HARDER'
     d.rectangle((0, 0, w, h * 0.16), fill=(250, 170, 40))
     draw_centered(d, (10, 0, w - 10, h * 0.16), 'INVERSE CRAMER INDEX', 60, (30, 20, 0))
     draw_centered(d, (20, h * 0.2, w - 20, h * 0.42), f'CRAMER: {act} {tick}', 90, (80, 230, 120))
@@ -221,25 +266,64 @@ def index_card(w, h, score):
 class Scene:
     def __init__(self):
         self.amap = command_asset_map()
-        self.backwall = load('base scene/backwall.webp')
+        self.backwall = load('base scene/backwall.webp').filter(ImageFilter.GaussianBlur(2.5))  # studio depth of field; also hides the smeared blocks in the skyline art
         self.board_logo = load('base scene/board_head_ursas.webp')
         self.board_head = load('base scene/board_head_empty.webp')
         self.board_frame = load('base scene/board_news.webp')
-        self.body = load('base scene/body-shirt.webp')
+        self.body = despeckle(load('base scene/body-shirt.webp'))
+        self.table = load('base scene/table.webp')
         self.fg = Image.new('RGBA', (SCENE_W, SCENE_H))
-        for n in ('table', 'micphone', 'cap'):
-            self.fg.alpha_composite(load(f'base scene/{n}.webp'))
+        for n in ('micphone', 'cap'):
+            self.fg.alpha_composite(despeckle(load(f'base scene/{n}.webp')))
         self.layers = {}
         self.cache = {}
-        self.mouth = {n: load(f'mounth/{n}.webp') for n in
-                      ('mounth_close_neitral', 'mounth_open_beauty', 'mounth_open_round', 'mounth_open_trapecia')}
+        self.sleeve = {n: self._sleeve(f'public/base scene/arm_base_{n}.webp') for n in ('left', 'right')}
+        self.table = self._dark_desk_edge(self.table)
+        self.mouth = {n: load(f'mounth/{n}.webp') for n in ('mounth_close_neitral', *MOUTH_SOFT, *MOUTH_LOUD)}
+        self.mouth_cache = {}
         self.board_window = (70, 360, 950, 762)   # inner picture area of board_news.webp
         self.boards = {'logo': self._board_logo()}
 
     def layer(self, rel):
         if rel not in self.layers:  # rel is repo-relative, as in commandAssetMap
-            self.layers[rel] = Image.open(ROOT / rel).convert('RGBA')
+            im = despeckle(Image.open(ROOT / rel).convert('RGBA'))
+            if rel.startswith('public/arm/'):
+                im = self._tuck_sleeve(im)
+            self.layers[rel] = erase_drawn_mouth(im, DRAWN_MOUTH[rel]) if rel in DRAWN_MOUTH else im
         return self.layers[rel]
+
+    def _sleeve(self, rel):
+        """The jacket side of a resting arm without its paw. A raised arm leaves that side of the torso empty
+        (the background showed through between the jacket and the desk), so this fills it."""
+        a = np.array(self.layer(rel))
+        dark = (a[..., :3].mean(2) < 110) & (a[..., 3] > 128)
+        paw = ndimage.binary_dilation(ndimage.binary_erosion(dark, iterations=5), iterations=9) & (a[..., 3] > 0)
+        fill = np.median(a[(a[..., 3] > 200) & ~dark & ~paw][:, :3], 0)
+        a[paw, :3] = fill  # sleeve cloth down to the desk, which hides the rest
+        a[paw, 3] = 255
+        return Image.fromarray(a)
+
+    @staticmethod
+    def _dark_desk_edge(table):
+        """The desk's top outline is drawn in grey, which reads as a gap under the paws; make it the same
+        near-black as every other outline."""
+        a = np.array(table)
+        top = np.argmax(a[..., 3] > 128, axis=0)
+        for x in np.nonzero(a[..., 3].max(0) > 128)[0]:
+            band = a[top[x]:top[x] + 9, x]
+            grey = band[..., :3].mean(1) < 140
+            band[grey, :3] = (26, 22, 30)
+        return Image.fromarray(a)
+
+    def _tuck_sleeve(self, im):
+        """Raised arms end in a sleeve stub that pokes over the desk edge as a grey step; cut the stub at the
+        desk so the sleeve goes behind it. Arms whose paw rests on the desk overlap it a lot and stay whole."""
+        a = np.array(im)
+        table = np.array(self.table)[..., 3]
+        if ((a[..., 3] > 128) & (table > 128)).sum() > 4000:
+            return im
+        a[..., 3] = (a[..., 3].astype(np.uint16) * (255 - table) // 255).astype(np.uint8)
+        return Image.fromarray(a)
 
     def _board_logo(self):
         b = Image.new('RGBA', (SCENE_W, SCENE_H))
@@ -251,43 +335,120 @@ class Scene:
         b.alpha_composite(self.board_frame)
         x0, y0, x1, y1 = self.board_window
         if picture is not None:
-            b.alpha_composite(cover(picture.convert('RGBA'), x1 - x0, y1 - y0), (x0, y0))
+            pic = picture.convert('RGBA')
+            want = (y1 - y0) / (x1 - x0)
+            if pic.height > pic.width * want:  # tall page screenshot: keep the headline at the top
+                pic = pic.crop((0, 0, pic.width, round(pic.width * want)))
+            b.alpha_composite(cover(pic, x1 - x0, y1 - y0), (x0, y0))
         b.alpha_composite(self.board_head)
-        draw_centered(ImageDraw.Draw(b), (130, 195, 894, 335), title.upper(), 60, (255, 246, 207),
+        draw_centered(ImageDraw.Draw(b), (175, 195, 849, 335), title.upper(), 58, (255, 246, 207),
                       stroke=3, stroke_fill=(120, 69, 0), lines_max=2)
         self.boards[key] = b
 
-    def compose(self, board, head, larm, rarm, dy=0):
-        key = (board, head, larm, rarm, dy)
+    def compose(self, board, head, larm, rarm, dy=0, breath=0):
+        key = (board, head, larm, rarm, dy, breath)
         if key not in self.cache:
-            if len(self.cache) > 64:
+            if len(self.cache) > 256:
                 self.cache.clear()
             im = self.backwall.copy()
             im.alpha_composite(self.boards[board])
-            im.alpha_composite(self.body)
-            im.alpha_composite(self.layer(head))
-            im.alpha_composite(self.layer(larm))
-            r = self.layer(rarm)
-            im.alpha_composite(r.crop((0, -dy, SCENE_W, SCENE_H - dy)) if dy else r)
+            # breathing lifts torso, head and arms together (moving only the torso opened gaps at the shoulders)
+            up = lambda l, extra=0: l.crop((0, -(breath + extra), SCENE_W, SCENE_H - (breath + extra))) if breath + extra else l
+            im.alpha_composite(up(self.body))
+            im.alpha_composite(up(self.layer(head)))
+            for side, arm in (('left', larm), ('right', rarm)):
+                if not arm.endswith(f'arm_base_{side}.webp'):
+                    im.alpha_composite(up(self.sleeve[side]))
+            im.alpha_composite(self.table)  # paws lie on the desk, not under it
+            im.alpha_composite(up(self.layer(larm)))
+            im.alpha_composite(up(self.layer(rarm), dy))
             im.alpha_composite(self.fg)
             self.cache[key] = im
         return self.cache[key]
 
-    def mouth_sprite(self, name, frame, size=78):
-        sheet = self.mouth[name]
-        n = sheet.width // 100
-        fr = sheet.crop((min(frame, n - 1) * 100, 0, min(frame, n - 1) * 100 + 100, 100))
-        return fr.resize((size, size), Image.LANCZOS)
+    def put_mouth(self, im, name, frame, pos):
+        """Draw one sprite frame: centred horizontally and top-aligned (upper lip) on `pos`, using the
+        mouth shape itself for alignment, since frames sit at different spots in their 100x100 cells."""
+        key = (name, frame)
+        if key not in self.mouth_cache:
+            sheet = self.mouth[name]
+            f = min(frame, sheet.width // 100 - 1)
+            self.mouth_cache[key] = clean_mouth(sheet.crop((f * 100, 0, f * 100 + 100, 100)))
+        fr, (cx, top) = self.mouth_cache[key]
+        if fr is None:
+            return
+        im.alpha_composite(fr, (round(pos[0] - cx), round(pos[1] - top)))
 
 
 # mouth position per head image (scene px); turned heads have their own drawn mouth
-MOUTH_POS = {
-    'public/base scene/head-base.webp': (560, 678),
-    'public/head/head_left_mid_turn.webp': (598, 668),
-    'public/head/head_right_low_turn.webp': (512, 668),
-    'public/head/head_right_high_turn.webp': (392, 668),
-    'public/head/head_right_low_tilt.webp': (502, 655),
+MOUTH_POS = {  # upper-lip anchor of the mouth sprite, per head image (scene px)
+    'public/base scene/head-base.webp': (552, 680),
+    'public/head/head_left_mid_turn.webp': (595, 668),
+    'public/head/head_right_low_turn.webp': (509, 664),
+    'public/head/head_right_high_turn.webp': (389, 668),
+    'public/head/head_right_low_tilt.webp': (499, 664),
 }
+MOUTH_SIZE = 115
+# turned heads have a mouth drawn in; it is painted over so only the sprite shows (no double mouth)
+DRAWN_MOUTH = {h: (x + 8, y + 12) for h, (x, y) in MOUTH_POS.items() if 'head-base' not in h}
+
+
+def components(mask):
+    """Connected pixel groups (8-neighbour) of a small boolean mask, as lists of (y, x)."""
+    h, w = mask.shape
+    seen = np.zeros_like(mask)
+    out = []
+    for y, x in zip(*np.nonzero(mask)):
+        if seen[y, x]:
+            continue
+        seen[y, x] = True
+        stack, px = [(y, x)], []
+        while stack:
+            cy, cx = stack.pop()
+            px.append((cy, cx))
+            for ny in (cy - 1, cy, cy + 1):
+                for nx in (cx - 1, cx, cx + 1):
+                    if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not seen[ny, nx]:
+                        seen[ny, nx] = True
+                        stack.append((ny, nx))
+        out.append(px)
+    return out
+
+
+def clean_mouth(cell):
+    """Remove stray dots from a 100x100 mouth frame, scale it, and return (image, (centre_x, top_y))
+    of the main shape (the chin shine stays but does not move the anchor)."""
+    a = np.array(cell)
+    cs = components(a[..., 3] > 20)
+    if not cs:
+        return None, (0, 0)
+    main = max(cs, key=len)
+    for c in cs:
+        if len(c) < 0.03 * len(main):  # dots, not the shine line under the lips
+            ys, xs = zip(*c)
+            a[list(ys), list(xs), 3] = 0
+    ys, xs = zip(*main)
+    k = MOUTH_SIZE / 100
+    img = Image.fromarray(a).resize((round(100 * k), round(100 * k)), Image.LANCZOS)
+    return img, ((min(xs) + max(xs) + 1) / 2 * k, min(ys) * k)
+
+
+def erase_drawn_mouth(im, center):
+    x, y = center
+    rx, ry = 95, 30
+    patch = im.crop((x - 30, y + ry + 6, x + 30, y + ry + 26)).convert('RGB')  # chin fur just below the mouth
+    fur = tuple(int(np.median(np.asarray(patch)[..., c])) for c in range(3))
+    mask = Image.new('L', im.size)
+    ImageDraw.Draw(mask).ellipse((x - rx, y - ry, x + rx, y + ry), fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(8))
+    im.paste(Image.new('RGBA', im.size, fur + (255,)), (0, 0), Image.composite(mask, Image.new('L', im.size), im.getchannel('A')))
+    return im
+
+
+# mouth sheets (frames go from widest to smallest); quiet syllables use narrow shapes, loud ones wide
+MOUTH_SOFT = ['mounth_open_narrow', 'mounth_open_narrow_wider', 'mounth_open_oval_wide', 'mounth_open_lips_teeth']
+MOUTH_LOUD = ['mounth_open_beauty', 'mounth_open_round', 'mounth_open_trapecia', 'mounth_open_round_full',
+              'mounth_open_rect_teeth', 'mounth_open_mid_teeth', 'mounth_open_oval_black', 'mounth_open_trapecia_noteeth']
 
 
 def ease(t):
@@ -306,7 +467,7 @@ CAMERAS = {
     'push_in': (1.0, 1.35, None, HEAD_CENTER, None, ease),
     'pull_out': (1.45, 1.0, HEAD_CENTER, None, None, ease),
     'snap_out': (2.3, 1.0, HEAD_CENTER, None, 0.7, ease_out),
-    'slow_push': (1.0, 1.15, None, HEAD_CENTER, None, ease),
+    'slow_push': (1.0, 1.1, None, (SCENE_W / 2, HEAD_CENTER[1]), None, ease),  # stays centred so the board title fits
 }
 
 
@@ -381,12 +542,17 @@ def blit(frame, img, x, y):
         frame.alpha_composite(img.crop(box), (max(0, x), max(0, y)))
 
 
+_BG = {}  # blurred backdrop per insert image
+
+
 def fullscreen_insert(frame, img, t, dur, mode):
     """News-style insert: quick zoom-in entry, then pan down the screenshot (fly-over) or Ken Burns."""
-    img = img.convert('RGBA')
-    bg = cover(img, OUT_W, OUT_H).filter(ImageFilter.GaussianBlur(30))
-    frame.alpha_composite(bg)
-    frame.alpha_composite(Image.new('RGBA', (OUT_W, OUT_H), (0, 0, 0, 120)))
+    img = img if img.mode == 'RGBA' else img.convert('RGBA')
+    if id(img) not in _BG:
+        bg = cover(img, OUT_W, OUT_H).filter(ImageFilter.GaussianBlur(30))
+        bg.alpha_composite(Image.new('RGBA', (OUT_W, OUT_H), (0, 0, 0, 120)))
+        _BG[id(img)] = bg
+    frame.alpha_composite(_BG[id(img)])
     k = t / dur
     if mode == 'scroll':     # fly-over down the page screenshot
         w = 1000
@@ -414,11 +580,12 @@ def build_timeline(ep, scene, tmp):
     segs, audio, rate, cursor = [], [], 22050, 0.0
     news_items = [s for s in ep['segments'] if s['type'] == 'news']
     for i, seg in enumerate(ep['segments']):
-        lead = 0.35
+        lead = 1.6 if seg['type'] == 'intro' else 0.35  # intro: let the opening sting play first
         t, pcm_parts, words, events, talk = lead, [np.zeros(int(lead * rate))], [], [], []
         for j, ch in enumerate(parse_script(seg['text'])):
             if ch['text']:
-                pcm, rate, starts = tts(ch['text'], tmp / f'seg{i}_{j}.wav', voice)
+                pcm, rate, starts = tts(ch['text'], tmp / f'seg{i}_{j}.wav', {**voice, **seg.get('voice', {}),
+                                        'settings': {**voice.get('settings', {}), **seg.get('voice', {}).get('settings', {})}})
                 d = len(pcm) / rate
                 n = max(1, len(ch['text']))
 
@@ -428,8 +595,8 @@ def build_timeline(ep, scene, tmp):
                 for w in ch['text'].split():
                     words.append((w, t + at(pos), t + at(pos + len(w)))); pos += len(w) + 1
                 cmds = ch['cmds']
-                if not cmds and d > 4:
-                    cmds = [(n // 2, random.choice(AUTO_GESTURES))]
+                if not cmds and (d > 4 or random.random() < AUTO_GESTURE_CHANCE):
+                    cmds = [(n // 3, random.choice(AUTO_GESTURES))]
                 events += [(cursor + t + at(p), c) for p, c in cmds]
                 talk.append((t, t + d))
                 pcm_parts.append(pcm); t += d
@@ -437,23 +604,25 @@ def build_timeline(ep, scene, tmp):
             if ch['pause_after']:
                 pcm_parts.append(np.zeros(int(ch['pause_after'] * rate))); t += ch['pause_after']
         speech = t - lead
-        tail = 0.6 if seg['type'] == 'news' else 0.35
+        tail = {'news': 0.6, 'outro': 2.6}.get(seg['type'], 0.35)  # outro: room for the closing sting
         dur = lead + speech + tail + (1.4 if seg['type'] == 'news' else 0)  # room for the BEARISH stamp
         board = 'logo'
         if seg['type'] == 'news':
             pic = seg.get('image') or seg.get('screenshot')
             board = f'news{i}'
-            scene.add_board(board, seg['title'], Image.open(ROOT / pic) if pic else None)
+            scene.add_board(board, seg['title'], media(pic) if pic else None)
         elif seg['type'] == 'cramer':
             board = f'cramer{i}'
             seg['_card'] = cramer_card(880, 1000, seg['call'])
-            scene.add_board(board, 'Inverse Cramer', seg['_card'])
+            scene.add_board(board, 'Inverse Cramer', None)  # the card itself is shown full screen
         elif seg['type'] == 'index':
             score = seg.get('score', ursas_index(news_items))
+            if 'score' not in seg and 'fear_greed' in seg:  # blend news mood with market fear (0 = extreme fear)
+                score = round((score + 100 - seg['fear_greed']) / 2)
             seg['score'] = score
             seg['_card'] = index_card(880, 1000, score)
             board = f'index{i}'
-            scene.add_board(board, 'Ursas Index', seg['_card'])
+            scene.add_board(board, 'Ursas Index', None)
         segs.append(dict(seg=seg, start=cursor, dur=dur, lead=lead, speech=speech, words=words,
                          events=events, talk=talk, board=board))
         pcm_parts.append(np.zeros(int((dur - t) * rate)))
@@ -462,13 +631,51 @@ def build_timeline(ep, scene, tmp):
     return segs, np.concatenate(audio), rate, cursor
 
 
+def soundtrack(segs, voice, rate, music=True):
+    """Voice + music bed ducked under speech + stings and effects at the same moments the picture uses."""
+    import audio as sfx  # video/audio.py
+    n = len(voice)
+    out = voice.copy()
+
+    def add(x, t, gain):
+        i = int(t * rate)
+        if 0 <= i < n:
+            out[i:i + len(x)] += gain * x[:n - i]
+
+    speech = np.convolve(np.abs(voice), np.ones(int(0.3 * rate)) / (0.3 * rate), mode='same')
+    duck = 1 - 0.75 * np.clip(speech / (np.percentile(speech, 90) or 1), 0, 1)  # music steps back under the voice
+    last = segs[-1]
+    if music:  # news-package music only at the edges and between stories, not under the whole show
+        theme, hit = sfx.news_theme(rate)
+        fade = np.ones(len(theme))
+        fade[int((hit - 0.5) * rate):] = 0  # opening: the theme runs under the greeting, its final hit is not used
+        fade = np.convolve(fade, np.ones(int(0.8 * rate)) / (0.8 * rate), mode='same')
+        bed = np.zeros(n)
+        bed[:min(n, len(theme))] = (theme * fade)[:n]
+        end_t = last['start'] + last['lead'] + last['speech'] + 0.3  # closing: the final hit lands as he finishes
+        i = int((end_t - hit) * rate)
+        bed[max(0, i):i + len(theme)] += theme[max(0, -i):n - i] if i < n else 0
+        out += 0.3 * bed * duck
+        bump, bhit = sfx.bumper(rate)
+        for sg in segs[1:-1]:  # stinger on each 'next story' and card change
+            add(bump, sg['start'] - bhit + 0.15, 0.22)
+    for sg in segs:
+        st, ld, sp = sg['start'], sg['lead'], sg['speech']
+        if sg['seg']['type'] == 'news':
+            add(sfx.whoosh(rate), st + ld + sp * 0.22 - 0.25, 0.35)
+            add(sfx.thud(rate), st + sg['dur'] - 1.9 + 0.3, 0.6)  # stamp lands
+        elif sg['seg'].get('_card'):
+            add(sfx.whoosh(rate), st + ld + sp * 0.25 - 0.25, 0.35)
+    return out / max(1, np.abs(out).max() / 0.98)
+
+
 def render(ep_path, out_path):
     ep = json.loads(Path(ep_path).read_text(encoding='utf-8'))
     ep_dir = Path(ep_path).resolve().parent
     for s in ep['segments']:  # paths in the episode are relative to the episode file
         for k in ('image', 'screenshot'):
             if s.get(k):
-                s[k] = str((ep_dir / s[k]).relative_to(ROOT))
+                s[k] = str(ep_dir / s[k])
     random.seed(ep.get('seed', 1))
     scene = Scene()
     tmp = Path(tempfile.mkdtemp())
@@ -480,10 +687,11 @@ def render(ep_path, out_path):
     level = np.array([np.sqrt(np.mean(audio[int(i * spf):int((i + 1) * spf)] ** 2) + 1e-9) for i in range(nfr)])
     level = level / (np.percentile(level, 98) or 1)
 
+    mix = soundtrack(segs, audio, rate, ep.get('music', True))
     wav = tmp / 'mix.wav'
     with wave.open(str(wav), 'wb') as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
-        w.writeframes((np.clip(audio, -1, 1) * 32767).astype(np.int16).tobytes())
+        w.writeframes((np.clip(mix, -1, 1) * 32767).astype(np.int16).tobytes())
 
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     ff = subprocess.Popen(['ffmpeg', '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24',
@@ -519,21 +727,20 @@ def render(ep_path, out_path):
 
         speaking = any(a <= lt < b for a, b in sg['talk'])
         dy = int(round(math.sin(t * 2 * math.pi * 4))) * 6 if pose['wiggle'][0] else 0  # scratching
-        im = scene.compose(sg['board'], pose['head'][0], pose['left'][0], pose['right'][0], dy).copy()
+        breath = -round(1 + math.sin(t * 2 * math.pi / 3.5)) * 2  # 0, -2 or -4 px, one breath every 3.5 s
+        key = (sg['board'], pose['head'][0], pose['left'][0], pose['right'][0])
+        im = scene.compose(*key, dy, breath).copy()
         lv = level[fi] if speaking else 0
         mpos = MOUTH_POS.get(pose['head'][0], MOUTH_POS[base_head])
-        is_base_head = pose['head'][0] == base_head
+        mpos = (mpos[0], mpos[1] + breath)
         if lv > 0.18:
             if not was_open:
-                variant = random.choice(['mounth_open_beauty', 'mounth_open_round', 'mounth_open_trapecia'])
-            frame_idx = int(max(0, 7 - lv * 7))
-            sp = scene.mouth_sprite(variant, frame_idx)
-            im.alpha_composite(sp, (mpos[0] - sp.width // 2, mpos[1] - sp.height // 2))
+                variant = random.choice(MOUTH_SOFT if lv < 0.5 else MOUTH_LOUD)
+            n = scene.mouth[variant].width // 100
+            scene.put_mouth(im, variant, int((1 - min(lv, 1)) * (n - 1)), mpos)
             was_open = True
-        else:
-            if is_base_head:
-                sp = scene.mouth_sprite('mounth_close_neitral', 0)
-                im.alpha_composite(sp, (mpos[0] - sp.width // 2, mpos[1] - sp.height // 2))
+        else:  # closed sprite on every head: drawn mouths are erased
+            scene.put_mouth(im, 'mounth_close_neitral', 0, mpos)
             was_open = False
 
         cam = seg.get('camera') or ('slow_push' if seg['type'] == 'news' else 'static')
@@ -545,9 +752,9 @@ def render(ep_path, out_path):
         elif seg['type'] == 'news':
             a, b, c = sg['lead'] + sg['speech'] * 0.22, sg['lead'] + sg['speech'] * 0.55, sg['lead'] + sg['speech'] * 0.8
             if seg.get('screenshot') and a <= lt < b:
-                fullscreen_insert(frame, Image.open(ROOT / seg['screenshot']), lt - a, b - a, 'scroll')
+                fullscreen_insert(frame, media(seg['screenshot']), lt - a, b - a, 'scroll')
             elif seg.get('image') and b <= lt < c:
-                fullscreen_insert(frame, Image.open(ROOT / seg['image']), lt - b, c - b, 'kenburns')
+                fullscreen_insert(frame, media(seg['image']), lt - b, c - b, 'kenburns')
             lower_third(frame, seg['source'], lt)
             if lt > sg['dur'] - 1.9:
                 stamp(frame, lt - (sg['dur'] - 1.9), seg.get('verdict', 'BEARISH CONFIRMED'))
