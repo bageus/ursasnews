@@ -277,6 +277,8 @@ class Scene:
             self.fg.alpha_composite(despeckle(load(f'base scene/{n}.webp')))
         self.layers = {}
         self.cache = {}
+        self.sleeve = {n: self._sleeve(f'public/base scene/arm_base_{n}.webp') for n in ('left', 'right')}
+        self.table = self._dark_desk_edge(self.table)
         self.mouth = {n: load(f'mounth/{n}.webp') for n in ('mounth_close_neitral', *MOUTH_SOFT, *MOUTH_LOUD)}
         self.mouth_cache = {}
         self.board_window = (70, 360, 950, 762)   # inner picture area of board_news.webp
@@ -289,6 +291,29 @@ class Scene:
                 im = self._tuck_sleeve(im)
             self.layers[rel] = erase_drawn_mouth(im, DRAWN_MOUTH[rel]) if rel in DRAWN_MOUTH else im
         return self.layers[rel]
+
+    def _sleeve(self, rel):
+        """The jacket side of a resting arm without its paw. A raised arm leaves that side of the torso empty
+        (the background showed through between the jacket and the desk), so this fills it."""
+        a = np.array(self.layer(rel))
+        dark = (a[..., :3].mean(2) < 110) & (a[..., 3] > 128)
+        paw = ndimage.binary_dilation(ndimage.binary_erosion(dark, iterations=5), iterations=9) & (a[..., 3] > 0)
+        fill = np.median(a[(a[..., 3] > 200) & ~dark & ~paw][:, :3], 0)
+        a[paw, :3] = fill  # sleeve cloth down to the desk, which hides the rest
+        a[paw, 3] = 255
+        return Image.fromarray(a)
+
+    @staticmethod
+    def _dark_desk_edge(table):
+        """The desk's top outline is drawn in grey, which reads as a gap under the paws; make it the same
+        near-black as every other outline."""
+        a = np.array(table)
+        top = np.argmax(a[..., 3] > 128, axis=0)
+        for x in np.nonzero(a[..., 3].max(0) > 128)[0]:
+            band = a[top[x]:top[x] + 9, x]
+            grey = band[..., :3].mean(1) < 140
+            band[grey, :3] = (26, 22, 30)
+        return Image.fromarray(a)
 
     def _tuck_sleeve(self, im):
         """Raised arms end in a sleeve stub that pokes over the desk edge as a grey step; cut the stub at the
@@ -331,6 +356,9 @@ class Scene:
             up = lambda l, extra=0: l.crop((0, -(breath + extra), SCENE_W, SCENE_H - (breath + extra))) if breath + extra else l
             im.alpha_composite(up(self.body))
             im.alpha_composite(up(self.layer(head)))
+            for side, arm in (('left', larm), ('right', rarm)):
+                if not arm.endswith(f'arm_base_{side}.webp'):
+                    im.alpha_composite(up(self.sleeve[side]))
             im.alpha_composite(self.table)  # paws lie on the desk, not under it
             im.alpha_composite(up(self.layer(larm)))
             im.alpha_composite(up(self.layer(rarm), dy))
