@@ -29,13 +29,16 @@ if (!url || !outDir || !name) {
     if (await b.isVisible().catch(() => false)) { await b.click().catch(() => {}); await page.waitForTimeout(800); break; }
   }
   await page.addStyleTag({ content: '[class*="cookie" i],[id*="cookie" i],[class*="consent" i],[id*="consent" i],[class*="sticky" i][class*="ad" i]{display:none!important}' });
-  // start the shot at the headline
-  const top = await page.evaluate(() => {
+  // frame the article column, starting at the headline (skips side rails and empty ad slots)
+  const box = await page.evaluate(() => {
     const h = document.querySelector('article h1, main h1, h1');
-    if (!h) return 0;
-    return Math.max(0, h.getBoundingClientRect().top + window.scrollY - 40);
+    if (!h) return { x: 0, y: 0, width: 1000 };
+    const col = h.closest('article') || h.parentElement;
+    const r = col.getBoundingClientRect();
+    const x = Math.max(0, r.left - 24);
+    return { x, y: Math.max(0, h.getBoundingClientRect().top + window.scrollY - 40), width: Math.min(1000 - x, r.width + 48) };
   });
-  await page.screenshot({ path: path.join(outDir, `${name}_page.png`), clip: { x: 0, y: top, width: 1000, height: 2200 }, fullPage: true });
+  await page.screenshot({ path: path.join(outDir, `${name}_page.png`), clip: { ...box, height: 2200 }, fullPage: true });
 
   const og = await page.evaluate(() => document.querySelector('meta[property="og:image"]')?.content || '');
   if (og) {

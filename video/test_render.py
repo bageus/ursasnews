@@ -12,6 +12,8 @@ chunks = render.parse_script('Hi there. *speak_pause 900 *scratch_head Wait *lef
 assert [c['text'] for c in chunks] == ['Hi there.', 'Wait what?']
 assert chunks[0]['pause_after'] == 0.9 and chunks[0]['pause_cmds'] == ['scratch_head']
 assert chunks[1]['cmds'] == [(4, 'left_arm_high')]
+c2 = render.parse_script('The U.S. fell. Then rose.')
+assert [c['text'] for c in c2] == ['The U.S. fell.', 'Then rose.'] and c2[0]['pause_after'] == render.SENTENCE_PAUSE
 
 text = 'Hi bear'
 fake = {'audio_base64': base64.b64encode(np.zeros(2205, '<i2').tobytes()).decode(),

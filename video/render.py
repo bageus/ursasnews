@@ -77,6 +77,9 @@ def ursas_index(news):
 
 # ---------------------------------------------------------------- speech
 
+SENTENCE_PAUSE = 0.4
+
+
 def parse_script(text):
     """Script -> chunks of speech split by pauses.
 
@@ -101,6 +104,13 @@ def parse_script(text):
                 cur['cmds'].append((len(' '.join(cur['words'])), name))
         else:
             cur['words'].append(tok)
+            nxt = toks[i + 1] if i + 1 < len(toks) else ''
+            # breathe after each sentence (not after abbreviations like U.S.) unless a pause is scripted
+            if re.search(r'[.?!]$', tok) and not re.fullmatch(r'(?:[A-Z]\.)+', tok) and nxt and \
+                    not nxt.startswith(('*speak_pause', '*pause')):
+                cur['pause_after'] = SENTENCE_PAUSE
+                chunks.append(cur)
+                cur = {'words': [], 'cmds': [], 'pause_after': 0.0}
         i += 1
     chunks.append(cur)
     # commands at the very start of a chunk that follows a pause belong to that pause
@@ -249,7 +259,8 @@ class Scene:
 
     def layer(self, rel):
         if rel not in self.layers:  # rel is repo-relative, as in commandAssetMap
-            self.layers[rel] = Image.open(ROOT / rel).convert('RGBA')
+            im = Image.open(ROOT / rel).convert('RGBA')
+            self.layers[rel] = erase_drawn_mouth(im, DRAWN_MOUTH[rel]) if rel in DRAWN_MOUTH else im
         return self.layers[rel]
 
     def _board_logo(self):
@@ -268,7 +279,7 @@ class Scene:
                 pic = pic.crop((0, 0, pic.width, round(pic.width * want)))
             b.alpha_composite(cover(pic, x1 - x0, y1 - y0), (x0, y0))
         b.alpha_composite(self.board_head)
-        draw_centered(ImageDraw.Draw(b), (130, 195, 894, 335), title.upper(), 60, (255, 246, 207),
+        draw_centered(ImageDraw.Draw(b), (175, 195, 849, 335), title.upper(), 58, (255, 246, 207),
                       stroke=3, stroke_fill=(120, 69, 0), lines_max=2)
         self.boards[key] = b
 
@@ -288,21 +299,36 @@ class Scene:
             self.cache[key] = im
         return self.cache[key]
 
-    def mouth_sprite(self, name, frame, size=78):
+    def mouth_sprite(self, name, frame, size=None):
         sheet = self.mouth[name]
         n = sheet.width // 100
         fr = sheet.crop((min(frame, n - 1) * 100, 0, min(frame, n - 1) * 100 + 100, 100))
-        return fr.resize((size, size), Image.LANCZOS)
+        return fr.resize((size or MOUTH_SIZE, size or MOUTH_SIZE), Image.LANCZOS)
 
 
 # mouth position per head image (scene px); turned heads have their own drawn mouth
-MOUTH_POS = {
-    'public/base scene/head-base.webp': (560, 678),
-    'public/head/head_left_mid_turn.webp': (598, 668),
-    'public/head/head_right_low_turn.webp': (512, 668),
-    'public/head/head_right_high_turn.webp': (392, 668),
-    'public/head/head_right_low_tilt.webp': (502, 655),
+MOUTH_POS = {  # where the mouth sprite is centred, per head image (scene px)
+    'public/base scene/head-base.webp': (560, 708),
+    'public/head/head_left_mid_turn.webp': (603, 696),
+    'public/head/head_right_low_turn.webp': (517, 692),
+    'public/head/head_right_high_turn.webp': (397, 696),
+    'public/head/head_right_low_tilt.webp': (507, 686),
 }
+MOUTH_SIZE = 115
+# turned heads have a mouth drawn in; it is painted over so only the sprite shows (no double mouth)
+DRAWN_MOUTH = {h: (x, y - 16) for h, (x, y) in MOUTH_POS.items() if 'head-base' not in h}
+
+
+def erase_drawn_mouth(im, center):
+    x, y = center
+    rx, ry = 78, 30
+    patch = im.crop((x - 30, y + ry + 6, x + 30, y + ry + 26)).convert('RGB')  # chin fur just below the mouth
+    fur = tuple(int(np.median(np.asarray(patch)[..., c])) for c in range(3))
+    mask = Image.new('L', im.size)
+    ImageDraw.Draw(mask).ellipse((x - rx, y - ry, x + rx, y + ry), fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(8))
+    im.paste(Image.new('RGBA', im.size, fur + (255,)), (0, 0), Image.composite(mask, Image.new('L', im.size), im.getchannel('A')))
+    return im
 
 
 # mouth sheets (frames go from widest to smallest); quiet syllables use narrow shapes, loud ones wide
@@ -327,7 +353,7 @@ CAMERAS = {
     'push_in': (1.0, 1.35, None, HEAD_CENTER, None, ease),
     'pull_out': (1.45, 1.0, HEAD_CENTER, None, None, ease),
     'snap_out': (2.3, 1.0, HEAD_CENTER, None, 0.7, ease_out),
-    'slow_push': (1.0, 1.15, None, HEAD_CENTER, None, ease),
+    'slow_push': (1.0, 1.1, None, (SCENE_W / 2, HEAD_CENTER[1]), None, ease),  # stays centred so the board title fits
 }
 
 
@@ -550,7 +576,6 @@ def render(ep_path, out_path):
         im = scene.compose(sg['board'], pose['head'][0], pose['left'][0], pose['right'][0], dy).copy()
         lv = level[fi] if speaking else 0
         mpos = MOUTH_POS.get(pose['head'][0], MOUTH_POS[base_head])
-        is_base_head = pose['head'][0] == base_head
         if lv > 0.18:
             if not was_open:
                 variant = random.choice(MOUTH_SOFT if lv < 0.5 else MOUTH_LOUD)
@@ -558,10 +583,9 @@ def render(ep_path, out_path):
             sp = scene.mouth_sprite(variant, int((1 - min(lv, 1)) * (n - 1)))
             im.alpha_composite(sp, (mpos[0] - sp.width // 2, mpos[1] - sp.height // 2))
             was_open = True
-        else:
-            if is_base_head:
-                sp = scene.mouth_sprite('mounth_close_neitral', 0)
-                im.alpha_composite(sp, (mpos[0] - sp.width // 2, mpos[1] - sp.height // 2))
+        else:  # closed sprite on every head: drawn mouths are erased
+            sp = scene.mouth_sprite('mounth_close_neitral', 0)
+            im.alpha_composite(sp, (mpos[0] - sp.width // 2, mpos[1] - sp.height // 2))
             was_open = False
 
         cam = seg.get('camera') or ('slow_push' if seg['type'] == 'news' else 'static')
