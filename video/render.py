@@ -1,0 +1,559 @@
+#!/usr/bin/env python3
+"""Render an Ursas News episode (episode JSON -> MP4).
+
+Usage: python3 video/render.py video/sample/episode.json -o out/episode.mp4
+
+Scene layers, gesture commands (*right_arm_mid_welcom, *left_turn_head_mid, ...) and the
+Ursas Index states are the same as in the web MVP (js/app-config.js, app.js).
+"""
+import argparse, functools, json, math, random, re, subprocess, tempfile, wave
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+
+ROOT = Path(__file__).resolve().parent.parent
+PUB = ROOT / 'public'
+OUT_W, OUT_H = 1080, 1920          # vertical 9:16
+SCENE_W, SCENE_H = 1024, 1536      # asset space
+FPS = 25
+HEAD_CENTER = (555, 650)
+
+FONT_DIRS = ['/usr/share/fonts/opentype/inter', '/usr/share/fonts/truetype/dejavu']
+
+
+@functools.lru_cache(maxsize=None)
+def font(size, black=True):
+    names = ['Inter-Black.otf', 'DejaVuSans-Bold.ttf'] if black else ['Inter-Bold.otf', 'DejaVuSans-Bold.ttf']
+    for d in FONT_DIRS:
+        for n in names:
+            p = Path(d) / n
+            if p.exists():
+                return ImageFont.truetype(str(p), size)
+    return ImageFont.load_default(size)
+
+
+def load(rel):
+    return Image.open(PUB / rel).convert('RGBA')
+
+
+def command_asset_map():
+    """Read commandAssetMap from js/app-config.js so the web preview and the renderer share one map."""
+    src = (ROOT / 'js/app-config.js').read_text(encoding='utf-8')
+    block = src[src.index('commandAssetMap'):]
+    block = block[:block.index('}')]
+    return {k: v for k, v in re.findall(r"(\w+):\s*'([^']*)'", block)}
+
+
+def bear_state(score):
+    # Same thresholds as getUrsasIndexBearState in app.js.
+    s = score or 0
+    if s > 90: return 'Bearcalypse'
+    if s > 50: return 'Extreme Bear'
+    if s == 50: return 'Bear'
+    if s > 30: return 'Calm Bear'
+    if s > 10: return 'Still Bear'
+    if s > 2: return 'Tiny Bear'
+    return 'Invisible Bear'
+
+
+def ursas_index(news):
+    # Port of calculateUrsasIndex in app.js: bear vs bull strength -> 0..100.
+    bear = sum(min(10, max(1, n.get('strength', 1))) for n in news if n.get('sentiment') == 'bearish')
+    bull = sum(min(10, max(1, n.get('strength', 1))) for n in news if n.get('sentiment') == 'bullish')
+    if bear + bull == 0:
+        return 50
+    return round(min(100, max(0, 50 + (bear - bull) / (bear + bull) * 50)))
+
+
+# ---------------------------------------------------------------- speech
+
+def parse_script(text):
+    """Script -> chunks of speech split by pauses.
+
+    '*cmd' tokens are gestures/actions, '*speak_pause 800' (or '*pause:800') stops the speech for 800 ms;
+    commands right after a pause play during the silence (e.g. '*speak_pause 1200 *scratch_head').
+    Returns [{'text': str, 'cmds': [(char_pos, cmd)], 'pause_after': seconds}].
+    """
+    chunks, cur = [], {'words': [], 'cmds': [], 'pause_after': 0.0}
+    toks = text.split()
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        if tok.startswith('*'):
+            name, _, arg = tok[1:].partition(':')
+            if name in ('speak_pause', 'pause'):
+                if not arg and i + 1 < len(toks) and toks[i + 1].isdigit():
+                    i += 1; arg = toks[i]
+                cur['pause_after'] += int(arg or 500) / 1000
+                chunks.append(cur)
+                cur = {'words': [], 'cmds': [], 'pause_after': 0.0}
+            else:
+                cur['cmds'].append((len(' '.join(cur['words'])), name))
+        else:
+            cur['words'].append(tok)
+        i += 1
+    chunks.append(cur)
+    # commands at the very start of a chunk that follows a pause belong to that pause
+    for prev, nxt in zip(chunks, chunks[1:]):
+        lead = [c for c in nxt['cmds'] if c[0] == 0]
+        nxt['cmds'] = [c for c in nxt['cmds'] if c[0] != 0]
+        prev.setdefault('pause_cmds', []).extend(n for _, n in lead)
+    return [dict(text=' '.join(c['words']), cmds=c['cmds'], pause_after=c['pause_after'],
+                 pause_cmds=c.get('pause_cmds', [])) for c in chunks if c['words'] or c['pause_after'] or c.get('pause_cmds')]
+
+
+# Combined actions on top of commandAssetMap: name -> [(limb, asset)]; 'wiggle' shakes the arm (scratching).
+ACTIONS = {
+    'scratch_head': [('right', 'public/arm/arm_right_high_head.webp'), ('head', 'public/head/head_right_low_tilt.webp'),
+                     ('wiggle', 'right')],
+    'finger_show': [('left', 'public/arm/arm_left_finger_show.webp')],
+    'shrug': [('left', 'public/arm/arm_left_high.webp'), ('right', 'public/arm/arm_right_hi_open.webp')],
+    'think': [('head', 'public/head/head_left_mid_turn.webp'), ('right', 'public/arm/arm_right_high_head.webp')],
+}
+# mild gestures added automatically when a long stretch of speech has none
+AUTO_GESTURES = ['right_arm_mid_open', 'left_arm_mid', 'right_turn_head_low', 'left_turn_head_mid',
+                 'right_arm_low_open', 'right_tilt_head_low', 'finger_show']
+
+
+def tts(text, path, voice):
+    # shortcut: espeak-ng robot voice for the prototype, swap for ElevenLabs (word timestamps) for real episodes.
+    subprocess.run(['espeak-ng', '-v', voice.get('espeak', 'en-us+m3'), '-s', str(voice.get('wpm', 165)),
+                    '-p', str(voice.get('pitch', 30)), '-w', str(path), text], check=True)
+    with wave.open(str(path)) as w:
+        rate = w.getframerate()
+        pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+    return pcm, rate
+
+
+# ---------------------------------------------------------------- cards
+
+def fit_text(draw, text, box_w, box_h, max_size, black=True, lines_max=3):
+    for size in range(max_size, 14, -2):
+        f = font(size, black)
+        words, lines, cur = text.split(), [], ''
+        for w in words:
+            t = (cur + ' ' + w).strip()
+            if draw.textlength(t, font=f) <= box_w:
+                cur = t
+            else:
+                lines.append(cur); cur = w
+        lines.append(cur)
+        if len(lines) <= lines_max and len(lines) * size * 1.15 <= box_h:
+            return f, lines
+    return font(14, black), [text]
+
+
+def draw_centered(draw, box, text, max_size, fill, stroke=0, stroke_fill='black', black=True, lines_max=3):
+    x0, y0, x1, y1 = box
+    f, lines = fit_text(draw, text, x1 - x0, y1 - y0, max_size, black, lines_max)
+    lh = f.size * 1.15
+    y = y0 + ((y1 - y0) - lh * len(lines)) / 2
+    for ln in lines:
+        w = draw.textlength(ln, font=f)
+        draw.text((x0 + (x1 - x0 - w) / 2, y), ln, font=f, fill=fill, stroke_width=stroke, stroke_fill=stroke_fill)
+        y += lh
+
+
+def cover(img, w, h):
+    s = max(w / img.width, h / img.height)
+    img = img.resize((max(w, round(img.width * s)), max(h, round(img.height * s))), Image.LANCZOS)
+    l, t = (img.width - w) // 2, (img.height - h) // 2
+    return img.crop((l, t, l + w, t + h))
+
+
+def cramer_card(w, h, call):
+    img = Image.new('RGBA', (w, h), (18, 22, 40, 255))
+    d = ImageDraw.Draw(img)
+    act, tick = call['action'].upper(), call['ticker'].upper()
+    inv = 'SELL' if act == 'BUY' else 'SELL HARDER'
+    d.rectangle((0, 0, w, h * 0.16), fill=(250, 170, 40))
+    draw_centered(d, (10, 0, w - 10, h * 0.16), 'INVERSE CRAMER INDEX', 60, (30, 20, 0))
+    draw_centered(d, (20, h * 0.2, w - 20, h * 0.42), f'CRAMER: {act} {tick}', 90, (80, 230, 120))
+    d.line((40, h * 0.31, w - 40, h * 0.31), fill=(230, 40, 40), width=10)
+    draw_centered(d, (20, h * 0.46, w - 20, h * 0.72), f'URSAS: {inv} {tick}', 110, (255, 60, 60))
+    cx, top = w / 2, h * 0.76
+    d.polygon([(cx - 70, top), (cx + 70, top), (cx + 70, top + 60), (cx + 120, top + 60), (cx, h * 0.97),
+               (cx - 120, top + 60), (cx - 70, top + 60)], fill=(230, 40, 40))
+    return img
+
+
+def index_card(w, h, score):
+    img = Image.new('RGBA', (w, h), (18, 22, 40, 255))
+    d = ImageDraw.Draw(img)
+    d.rectangle((0, 0, w, h * 0.16), fill=(250, 170, 40))
+    draw_centered(d, (10, 0, w - 10, h * 0.16), 'URSAS INDEX', 64, (30, 20, 0))
+    draw_centered(d, (10, h * 0.18, w - 10, h * 0.5), str(score), 220, (255, 255, 255))
+    draw_centered(d, (10, h * 0.5, w - 10, h * 0.64), bear_state(score).upper(), 80, (255, 90, 70))
+    x0, x1, y0, y1 = w * 0.08, w * 0.92, h * 0.72, h * 0.84
+    d.rounded_rectangle((x0, y0, x1, y1), 20, fill=(50, 55, 80))
+    for i in range(100):  # green (calm) -> red (bearcalypse) gradient, filled up to score
+        if i >= score: break
+        c = (int(60 + 195 * i / 100), int(200 - 170 * i / 100), 60)
+        d.rectangle((x0 + (x1 - x0) * i / 100, y0, x0 + (x1 - x0) * (i + 1) / 100 + 1, y1), fill=c)
+    f = font(36, False)
+    d.text((x0, y1 + 14), 'CALM', font=f, fill=(180, 180, 200))
+    d.text((x1 - d.textlength('BEARCALYPSE', font=f), y1 + 14), 'BEARCALYPSE', font=f, fill=(180, 180, 200))
+    return img
+
+
+# ---------------------------------------------------------------- scene
+
+class Scene:
+    def __init__(self):
+        self.amap = command_asset_map()
+        self.backwall = load('base scene/backwall.webp')
+        self.board_logo = load('base scene/board_head_ursas.webp')
+        self.board_head = load('base scene/board_head_empty.webp')
+        self.board_frame = load('base scene/board_news.webp')
+        self.body = load('base scene/body-shirt.webp')
+        self.fg = Image.new('RGBA', (SCENE_W, SCENE_H))
+        for n in ('table', 'micphone', 'cap'):
+            self.fg.alpha_composite(load(f'base scene/{n}.webp'))
+        self.layers = {}
+        self.cache = {}
+        self.mouth = {n: load(f'mounth/{n}.webp') for n in
+                      ('mounth_close_neitral', 'mounth_open_beauty', 'mounth_open_round', 'mounth_open_trapecia')}
+        self.board_window = (70, 360, 950, 762)   # inner picture area of board_news.webp
+        self.boards = {'logo': self._board_logo()}
+
+    def layer(self, rel):
+        if rel not in self.layers:  # rel is repo-relative, as in commandAssetMap
+            self.layers[rel] = Image.open(ROOT / rel).convert('RGBA')
+        return self.layers[rel]
+
+    def _board_logo(self):
+        b = Image.new('RGBA', (SCENE_W, SCENE_H))
+        b.alpha_composite(self.board_logo)
+        return b
+
+    def add_board(self, key, title, picture):
+        b = Image.new('RGBA', (SCENE_W, SCENE_H))
+        b.alpha_composite(self.board_frame)
+        x0, y0, x1, y1 = self.board_window
+        if picture is not None:
+            b.alpha_composite(cover(picture.convert('RGBA'), x1 - x0, y1 - y0), (x0, y0))
+        b.alpha_composite(self.board_head)
+        draw_centered(ImageDraw.Draw(b), (130, 195, 894, 335), title.upper(), 60, (255, 246, 207),
+                      stroke=3, stroke_fill=(120, 69, 0), lines_max=2)
+        self.boards[key] = b
+
+    def compose(self, board, head, larm, rarm, dy=0):
+        key = (board, head, larm, rarm, dy)
+        if key not in self.cache:
+            if len(self.cache) > 64:
+                self.cache.clear()
+            im = self.backwall.copy()
+            im.alpha_composite(self.boards[board])
+            im.alpha_composite(self.body)
+            im.alpha_composite(self.layer(head))
+            im.alpha_composite(self.layer(larm))
+            r = self.layer(rarm)
+            im.alpha_composite(r.crop((0, -dy, SCENE_W, SCENE_H - dy)) if dy else r)
+            im.alpha_composite(self.fg)
+            self.cache[key] = im
+        return self.cache[key]
+
+    def mouth_sprite(self, name, frame, size=78):
+        sheet = self.mouth[name]
+        n = sheet.width // 100
+        fr = sheet.crop((min(frame, n - 1) * 100, 0, min(frame, n - 1) * 100 + 100, 100))
+        return fr.resize((size, size), Image.LANCZOS)
+
+
+# mouth position per head image (scene px); turned heads have their own drawn mouth
+MOUTH_POS = {
+    'public/base scene/head-base.webp': (560, 678),
+    'public/head/head_left_mid_turn.webp': (598, 668),
+    'public/head/head_right_low_turn.webp': (512, 668),
+    'public/head/head_right_high_turn.webp': (392, 668),
+    'public/head/head_right_low_tilt.webp': (502, 655),
+}
+
+
+def ease(t):
+    t = max(0.0, min(1.0, t))
+    return t * t * (3 - 2 * t)
+
+
+def ease_out(t):
+    t = max(0.0, min(1.0, t))
+    return 1 - (1 - t) ** 3
+
+
+CAMERAS = {
+    # name: (zoom_from, zoom_to, center_from, center_to, duration_s or None = whole segment, easing)
+    'static': (1.0, 1.0, None, None, None, ease),
+    'push_in': (1.0, 1.35, None, HEAD_CENTER, None, ease),
+    'pull_out': (1.45, 1.0, HEAD_CENTER, None, None, ease),
+    'snap_out': (2.3, 1.0, HEAD_CENTER, None, 0.7, ease_out),
+    'slow_push': (1.0, 1.15, None, HEAD_CENTER, None, ease),
+}
+
+
+def camera_box(name, t, dur):
+    zf, zt, cf, ct, d, fn = CAMERAS[name]
+    k = fn(t / (d or dur or 1))
+    base = (SCENE_W / 2, SCENE_H / 2)
+    cf, ct = cf or base, ct or base
+    z = zf + (zt - zf) * k
+    cx = cf[0] + (ct[0] - cf[0]) * k
+    cy = cf[1] + (ct[1] - cf[1]) * k
+    vh = SCENE_H / z
+    vw = vh * OUT_W / OUT_H
+    x0 = min(max(cx - vw / 2, 0), SCENE_W - vw)
+    y0 = min(max(cy - vh / 2, 0), SCENE_H - vh)
+    return (x0, y0, x0 + vw, y0 + vh)
+
+
+# ---------------------------------------------------------------- overlays
+
+def lower_third(frame, source, t):
+    k = ease_out(t / 0.4)
+    d = ImageDraw.Draw(frame)
+    y = 1330
+    x = -700 + 740 * k
+    d.rectangle((x, y, x + 680, y + 70), fill=(200, 25, 35))
+    d.text((x + 24, y + 12), 'SOURCE', font=font(40), fill='white')
+    d.rectangle((x + 220, y + 8, x + 672, y + 62), fill='white')
+    d.text((x + 236, y + 14), source.upper()[:20], font=font(36), fill=(20, 20, 30))
+
+
+def top_bug(frame, tick_text, t):
+    d = ImageDraw.Draw(frame)
+    d.rectangle((0, 0, OUT_W, 64), fill=(15, 18, 32))
+    d.rectangle((0, 0, 260, 64), fill=(250, 170, 40))
+    d.text((18, 12), 'URSAS NEWS', font=font(36), fill=(30, 20, 0))
+    if int(t * 2) % 2 == 0:
+        d.ellipse((282, 22, 302, 42), fill=(230, 40, 40))
+    d.text((312, 14), 'LIVE', font=font(32), fill='white')
+    strip = Image.new('RGBA', (OUT_W - 400, 64), (15, 18, 32, 255))
+    f = font(30, False)
+    w = d.textlength(tick_text, font=f)
+    off = (t * 140) % (w + strip.width)
+    ImageDraw.Draw(strip).text((strip.width - off, 16), tick_text, font=f, fill=(255, 120, 110))
+    frame.alpha_composite(strip, (400, 0))
+
+
+def subtitle(frame, text):
+    if not text:
+        return
+    d = ImageDraw.Draw(frame)
+    draw_centered(d, (50, 1480, OUT_W - 50, 1760), text.upper(), 96, (255, 230, 60), stroke=8, lines_max=2)
+
+
+def stamp(frame, t, label='BEARISH CONFIRMED'):
+    k = ease_out(t / 0.35)
+    s = 2.2 - 1.2 * k
+    card = Image.new('RGBA', (900, 220))
+    d = ImageDraw.Draw(card)
+    d.rounded_rectangle((8, 8, 892, 212), 24, outline=(230, 30, 40), width=14)
+    draw_centered(d, (30, 20, 870, 200), label, 96, (230, 30, 40), lines_max=1)
+    card = card.resize((int(900 * s), int(220 * s)), Image.LANCZOS).rotate(-8, expand=True, resample=Image.BICUBIC)
+    card.putalpha(card.getchannel('A').point(lambda a: int(a * min(1, k * 1.5))))
+    frame.alpha_composite(card, ((OUT_W - card.width) // 2, 980 - card.height // 2))
+
+
+def blit(frame, img, x, y):
+    """alpha_composite that tolerates images hanging off the frame edges."""
+    x, y = int(x), int(y)
+    box = (max(0, -x), max(0, -y), min(img.width, frame.width - x), min(img.height, frame.height - y))
+    if box[2] > box[0] and box[3] > box[1]:
+        frame.alpha_composite(img.crop(box), (max(0, x), max(0, y)))
+
+
+def fullscreen_insert(frame, img, t, dur, mode):
+    """News-style insert: quick zoom-in entry, then pan down the screenshot (fly-over) or Ken Burns."""
+    img = img.convert('RGBA')
+    bg = cover(img, OUT_W, OUT_H).filter(ImageFilter.GaussianBlur(30))
+    frame.alpha_composite(bg)
+    frame.alpha_composite(Image.new('RGBA', (OUT_W, OUT_H), (0, 0, 0, 120)))
+    k = t / dur
+    if mode == 'scroll':     # fly-over down the page screenshot
+        w = 1000
+        sh = img.resize((w, round(img.height * w / img.width)), Image.LANCZOS)
+        view_h = 1200
+        z = 1.25 - 0.25 * ease_out(t / 0.5)
+        y = max(0, (sh.height - view_h)) * ease(k)
+        crop = sh.crop((0, y, w, y + min(view_h, sh.height)))
+        crop = crop.resize((int(crop.width * z), int(crop.height * z)), Image.LANCZOS)
+        blit(frame, crop.convert('RGBA'), (OUT_W - crop.width) // 2, 260 + (1200 - crop.height) // 2)
+    else:                    # Ken Burns close-up of the article picture
+        z = 1.0 + 0.2 * k
+        w = int(1000 * z)
+        pic = cover(img.convert('RGBA'), 1000, 760).resize((w, int(760 * z)), Image.LANCZOS)
+        frame.alpha_composite(pic.crop(((w - 1000) // 2, (pic.height - 760) // 2, (w - 1000) // 2 + 1000,
+                                        (pic.height - 760) // 2 + 760)), (40, 500))
+    if t < 0.08:  # flash on entry
+        frame.alpha_composite(Image.new('RGBA', (OUT_W, OUT_H), (255, 255, 255, int(255 * (1 - t / 0.08)))))
+
+
+# ---------------------------------------------------------------- episode
+
+def build_timeline(ep, scene, tmp):
+    voice = ep.get('voice', {})
+    segs, audio, rate, cursor = [], [], 22050, 0.0
+    news_items = [s for s in ep['segments'] if s['type'] == 'news']
+    for i, seg in enumerate(ep['segments']):
+        lead = 0.35
+        t, pcm_parts, words, events, talk = lead, [np.zeros(int(lead * rate))], [], [], []
+        for j, ch in enumerate(parse_script(seg['text'])):
+            if ch['text']:
+                pcm, rate = tts(ch['text'], tmp / f'seg{i}_{j}.wav', voice)
+                d = len(pcm) / rate
+                n = max(1, len(ch['text']))
+                pos = 0
+                for w in ch['text'].split():  # shortcut: word timing ~ character share; TTS timestamps will replace it
+                    words.append((w, t + d * pos / n, t + d * (pos + len(w)) / n)); pos += len(w) + 1
+                cmds = ch['cmds']
+                if not cmds and d > 4:
+                    cmds = [(n // 2, random.choice(AUTO_GESTURES))]
+                events += [(cursor + t + d * p / n, c) for p, c in cmds]
+                talk.append((t, t + d))
+                pcm_parts.append(pcm); t += d
+            events += [(cursor + t + 0.05, c) for c in ch['pause_cmds']]
+            if ch['pause_after']:
+                pcm_parts.append(np.zeros(int(ch['pause_after'] * rate))); t += ch['pause_after']
+        speech = t - lead
+        tail = 0.6 if seg['type'] == 'news' else 0.35
+        dur = lead + speech + tail + (1.4 if seg['type'] == 'news' else 0)  # room for the BEARISH stamp
+        board = 'logo'
+        if seg['type'] == 'news':
+            pic = seg.get('image') or seg.get('screenshot')
+            board = f'news{i}'
+            scene.add_board(board, seg['title'], Image.open(ROOT / pic) if pic else None)
+        elif seg['type'] == 'cramer':
+            board = f'cramer{i}'
+            seg['_card'] = cramer_card(880, 1000, seg['call'])
+            scene.add_board(board, 'Inverse Cramer', seg['_card'])
+        elif seg['type'] == 'index':
+            score = seg.get('score', ursas_index(news_items))
+            seg['score'] = score
+            seg['_card'] = index_card(880, 1000, score)
+            board = f'index{i}'
+            scene.add_board(board, 'Ursas Index', seg['_card'])
+        segs.append(dict(seg=seg, start=cursor, dur=dur, lead=lead, speech=speech, words=words,
+                         events=events, talk=talk, board=board))
+        pcm_parts.append(np.zeros(int((dur - t) * rate)))
+        audio += pcm_parts
+        cursor += dur
+    return segs, np.concatenate(audio), rate, cursor
+
+
+def render(ep_path, out_path):
+    ep = json.loads(Path(ep_path).read_text(encoding='utf-8'))
+    ep_dir = Path(ep_path).resolve().parent
+    for s in ep['segments']:  # paths in the episode are relative to the episode file
+        for k in ('image', 'screenshot'):
+            if s.get(k):
+                s[k] = str((ep_dir / s[k]).relative_to(ROOT))
+    random.seed(ep.get('seed', 1))
+    scene = Scene()
+    tmp = Path(tempfile.mkdtemp())
+    segs, audio, rate, total = build_timeline(ep, scene, tmp)
+
+    # per-frame audio level for lip-sync
+    spf = rate / FPS
+    nfr = int(total * FPS)
+    level = np.array([np.sqrt(np.mean(audio[int(i * spf):int((i + 1) * spf)] ** 2) + 1e-9) for i in range(nfr)])
+    level = level / (np.percentile(level, 98) or 1)
+
+    wav = tmp / 'mix.wav'
+    with wave.open(str(wav), 'wb') as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+        w.writeframes((np.clip(audio, -1, 1) * 32767).astype(np.int16).tobytes())
+
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    ff = subprocess.Popen(['ffmpeg', '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24',
+                           '-s', f'{OUT_W}x{OUT_H}', '-r', str(FPS), '-i', '-', '-i', str(wav),
+                           '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+                           '-c:a', 'aac', '-b:a', '128k', '-shortest', str(out_path)], stdin=subprocess.PIPE)
+
+    base_head = 'public/base scene/head-base.webp'
+    pose = {'head': (base_head, 0), 'left': ('public/base scene/arm_base_left.webp', 0),
+            'right': ('public/base scene/arm_base_right.webp', 0), 'wiggle': (None, 0)}
+    hold = 2.4
+    variant, was_open = 'mounth_open_beauty', False
+    ticker = ep.get('ticker', 'BEARS ARE HERE TO STAY')
+
+    for fi in range(nfr):
+        t = fi / FPS
+        sg = next(s for s in segs if s['start'] <= t < s['start'] + s['dur'] or s is segs[-1])
+        seg, lt = sg['seg'], t - sg['start']
+
+        # gestures: each command holds `hold` seconds, then the limb returns to base
+        for et, c in sg['events']:
+            if et <= t < et + 1 / FPS:
+                if c in ACTIONS:
+                    for limb, asset in ACTIONS[c]:
+                        pose[limb] = (asset, t)
+                elif scene.amap.get(c):
+                    limb = 'head' if 'head' in c else ('left' if c.startswith('left') else 'right')
+                    pose[limb] = (scene.amap[c], t)
+        for limb, default in (('head', base_head), ('left', 'public/base scene/arm_base_left.webp'),
+                              ('right', 'public/base scene/arm_base_right.webp'), ('wiggle', None)):
+            if pose[limb][0] != default and t - pose[limb][1] > hold:
+                pose[limb] = (default, t)
+
+        speaking = any(a <= lt < b for a, b in sg['talk'])
+        dy = int(round(math.sin(t * 2 * math.pi * 4))) * 6 if pose['wiggle'][0] else 0  # scratching
+        im = scene.compose(sg['board'], pose['head'][0], pose['left'][0], pose['right'][0], dy).copy()
+        lv = level[fi] if speaking else 0
+        mpos = MOUTH_POS.get(pose['head'][0], MOUTH_POS[base_head])
+        is_base_head = pose['head'][0] == base_head
+        if lv > 0.18:
+            if not was_open:
+                variant = random.choice(['mounth_open_beauty', 'mounth_open_round', 'mounth_open_trapecia'])
+            frame_idx = int(max(0, 7 - lv * 7))
+            sp = scene.mouth_sprite(variant, frame_idx)
+            im.alpha_composite(sp, (mpos[0] - sp.width // 2, mpos[1] - sp.height // 2))
+            was_open = True
+        else:
+            if is_base_head:
+                sp = scene.mouth_sprite('mounth_close_neitral', 0)
+                im.alpha_composite(sp, (mpos[0] - sp.width // 2, mpos[1] - sp.height // 2))
+            was_open = False
+
+        cam = seg.get('camera') or ('slow_push' if seg['type'] == 'news' else 'static')
+        frame = im.resize((OUT_W, OUT_H), Image.BILINEAR, box=camera_box(cam, lt, sg['dur']))
+
+        # inserts during news: page screenshot fly-over, then picture close-up
+        if seg['type'] == 'news' and not speaking and sg['lead'] < lt < sg['lead'] + sg['speech']:
+            lower_third(frame, seg['source'], lt)  # mid-speech pause: keep the bear on screen for his action
+        elif seg['type'] == 'news':
+            a, b, c = sg['lead'] + sg['speech'] * 0.22, sg['lead'] + sg['speech'] * 0.55, sg['lead'] + sg['speech'] * 0.8
+            if seg.get('screenshot') and a <= lt < b:
+                fullscreen_insert(frame, Image.open(ROOT / seg['screenshot']), lt - a, b - a, 'scroll')
+            elif seg.get('image') and b <= lt < c:
+                fullscreen_insert(frame, Image.open(ROOT / seg['image']), lt - b, c - b, 'kenburns')
+            lower_third(frame, seg['source'], lt)
+            if lt > sg['dur'] - 1.9:
+                stamp(frame, lt - (sg['dur'] - 1.9), seg.get('verdict', 'BEARISH CONFIRMED'))
+        elif seg.get('_card') and sg['lead'] + sg['speech'] * 0.25 <= lt < sg['lead'] + sg['speech'] * 0.75:
+            st = lt - (sg['lead'] + sg['speech'] * 0.25)
+            frame.alpha_composite(Image.new('RGBA', (OUT_W, OUT_H), (10, 12, 24, 255)))
+            card = seg['_card'].resize((1000, 1136), Image.LANCZOS)
+            frame.alpha_composite(card, (40, 380 + int(60 * (1 - ease_out(st / 0.4)))))
+            if st < 0.08:
+                frame.alpha_composite(Image.new('RGBA', (OUT_W, OUT_H), (255, 255, 255, int(255 * (1 - st / 0.08)))))
+
+        top_bug(frame, ticker, t)
+        if speaking:  # big subtitles for X: 4-word groups following the word timing
+            idx = max((k for k, w in enumerate(sg['words']) if w[1] <= lt), default=0)
+            g = idx // 4 * 4
+            subtitle(frame, ' '.join(w[0] for w in sg['words'][g:g + 4]))
+        if ep.get('watermark'):
+            ImageDraw.Draw(frame).text((20, OUT_H - 50), ep['watermark'], font=font(28, False), fill=(255, 255, 255))
+        ff.stdin.write(frame.convert('RGB').tobytes())
+
+    ff.stdin.close()
+    ff.wait()
+    print(f'{out_path}: {total:.1f}s, {nfr} frames')
+
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser()
+    ap.add_argument('episode')
+    ap.add_argument('-o', '--out', default='out/episode.mp4')
+    a = ap.parse_args()
+    render(a.episode, a.out)
