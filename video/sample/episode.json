@@ -1,0 +1,63 @@
+{
+  "title": "Ursas News — sample episode",
+  "seed": 7,
+  "watermark": "SAMPLE DATA · TEST RENDER",
+  "ticker": "BULL MARKETS ARE TEMPORARY · BEARS ARE FOREVER · STAY BEARISH ·",
+  "voice": {
+    "elevenlabs_voice_id": "y2Y5MeVPm6ZQXK64WUui",
+    "model_id": "eleven_multilingual_v2",
+    "settings": {
+      "stability": 0.27,
+      "similarity_boost": 0.92,
+      "style": 0.32,
+      "use_speaker_boost": true,
+      "speed": 0.96
+    },
+    "espeak": "en-us+m3",
+    "wpm": 165,
+    "pitch": 25
+  },
+  "segments": [
+    {
+      "type": "intro",
+      "camera": "snap_out",
+      "text": "*right_arm_mid_welcom Good evening, I'm Ursa, and this is Ursas News. *left_turn_head_mid The only news show that knows how every rally ends. *right_arm_hi_open Grab your honey, because tonight, the bulls are running out of road."
+    },
+    {
+      "type": "news",
+      "title": "Tech stocks hit record high",
+      "source": "Sample Wire",
+      "sentiment": "bearish",
+      "strength": 7,
+      "screenshot": "screenshot.png",
+      "image": "chart.png",
+      "text": "*right_arm_mid_open Our first story, from Sample Wire. Tech stocks closed at an all time high, led by A I chipmakers. *right_turn_head_low Sounds bullish? *left_arm_high Look closer. Margin debt is at a record too. Wait. *speak_pause 1400 *scratch_head Record highs, on record debt? *right_tilt_head_low When the last buyer is in, who is left to buy? *finger_show Verdict: bearish. Confirmed."
+    },
+    {
+      "type": "news",
+      "title": "Retail inflows reach yearly peak",
+      "source": "Sample Wire",
+      "sentiment": "bearish",
+      "strength": 6,
+      "image": "chart.png",
+      "text": "*left_arm_mid Story two. Retail inflows just hit their highest level of the year. *speak_pause 900 *think Hmm. *speak_pause 500 Folks, when your barber gives you stock tips, *shrug the bears are already in the building. Bearish. Confirmed."
+    },
+    {
+      "type": "cramer",
+      "call": {
+        "action": "buy",
+        "ticker": "NVDA"
+      },
+      "text": "*right_arm_hi_open Time for the Inverse Cramer Index. Jim says buy N V D A. *left_turn_head_mid You know what that means. *left_arm_high We sell. History says the bears will take it from here."
+    },
+    {
+      "type": "index",
+      "text": "*right_arm_mid_open And now, the Ursas Index. *right_turn_head_high Tonight's reading: extreme bear. Fear is cheap. Hope is expensive."
+    },
+    {
+      "type": "outro",
+      "camera": "pull_out",
+      "text": "*right_arm_mid_welcom That's all for tonight. I'm Ursa, this has been Ursas News. *left_tilt_head_low Remember, rallies are rentals, bears are forever. Stay bearish, and good night."
+    }
+  ]
+}
