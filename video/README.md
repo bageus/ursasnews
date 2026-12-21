@@ -10,6 +10,12 @@ pip install pillow numpy
 python3 video/render.py video/sample/episode.json -o out/episode.mp4
 ```
 
+## Voice
+
+With `ELEVENLABS_API_KEY` set, speech comes from ElevenLabs (`voice` in the episode: voice id, model,
+settings) with per-character timestamps for subtitles, gestures and pauses. Without the key it falls
+back to the espeak-ng robot voice. Self-check: `python3 video/test_render.py`.
+
 ## Script commands
 
 Inside `text`, tokens starting with `*` are not spoken:

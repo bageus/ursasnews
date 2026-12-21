@@ -6,7 +6,7 @@ Usage: python3 video/render.py video/sample/episode.json -o out/episode.mp4
 Scene layers, gesture commands (*right_arm_mid_welcom, *left_turn_head_mid, ...) and the
 Ursas Index states are the same as in the web MVP (js/app-config.js, app.js).
 """
-import argparse, functools, json, math, random, re, subprocess, tempfile, wave
+import argparse, base64, functools, json, os, urllib.request, math, random, re, subprocess, tempfile, wave
 from pathlib import Path
 
 import numpy as np
@@ -117,13 +117,32 @@ AUTO_GESTURES = ['right_arm_mid_open', 'left_arm_mid', 'right_turn_head_low', 'l
 
 
 def tts(text, path, voice):
-    # shortcut: espeak-ng robot voice for the prototype, swap for ElevenLabs (word timestamps) for real episodes.
+    """Returns (pcm float32, rate, per-character start times or None)."""
+    key = os.environ.get('ELEVENLABS_API_KEY')
+    if key and voice.get('elevenlabs_voice_id'):
+        return tts_elevenlabs(text, voice, key)
+    # fallback without a key: espeak-ng robot voice, timing is estimated from character share
     subprocess.run(['espeak-ng', '-v', voice.get('espeak', 'en-us+m3'), '-s', str(voice.get('wpm', 165)),
                     '-p', str(voice.get('pitch', 30)), '-w', str(path), text], check=True)
     with wave.open(str(path)) as w:
         rate = w.getframerate()
         pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
-    return pcm, rate
+    return pcm, rate, None
+
+
+def tts_elevenlabs(text, voice, key):
+    rate = 22050
+    url = (f"https://api.elevenlabs.io/v1/text-to-speech/{voice['elevenlabs_voice_id']}/with-timestamps"
+           f"?output_format=pcm_{rate}")
+    body = {'text': text, 'model_id': voice.get('model_id', 'eleven_multilingual_v2'),
+            'voice_settings': voice.get('settings', {})}
+    req = urllib.request.Request(url, json.dumps(body).encode(), {'xi-api-key': key, 'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        res = json.load(r)
+    pcm = np.frombuffer(base64.b64decode(res['audio_base64']), dtype='<i2').astype(np.float32) / 32768
+    al = res.get('alignment') or {}
+    starts = al.get('character_start_times_seconds')
+    return pcm, rate, starts if starts and len(starts) == len(text) else None
 
 
 # ---------------------------------------------------------------- cards
@@ -399,16 +418,19 @@ def build_timeline(ep, scene, tmp):
         t, pcm_parts, words, events, talk = lead, [np.zeros(int(lead * rate))], [], [], []
         for j, ch in enumerate(parse_script(seg['text'])):
             if ch['text']:
-                pcm, rate = tts(ch['text'], tmp / f'seg{i}_{j}.wav', voice)
+                pcm, rate, starts = tts(ch['text'], tmp / f'seg{i}_{j}.wav', voice)
                 d = len(pcm) / rate
                 n = max(1, len(ch['text']))
+
+                def at(p, d=d, n=n, starts=starts):  # time of character p: TTS timestamps, else character share
+                    return starts[min(p, len(starts) - 1)] if starts else d * p / n
                 pos = 0
-                for w in ch['text'].split():  # shortcut: word timing ~ character share; TTS timestamps will replace it
-                    words.append((w, t + d * pos / n, t + d * (pos + len(w)) / n)); pos += len(w) + 1
+                for w in ch['text'].split():
+                    words.append((w, t + at(pos), t + at(pos + len(w)))); pos += len(w) + 1
                 cmds = ch['cmds']
                 if not cmds and d > 4:
                     cmds = [(n // 2, random.choice(AUTO_GESTURES))]
-                events += [(cursor + t + d * p / n, c) for p, c in cmds]
+                events += [(cursor + t + at(p), c) for p, c in cmds]
                 talk.append((t, t + d))
                 pcm_parts.append(pcm); t += d
             events += [(cursor + t + 0.05, c) for c in ch['pause_cmds']]

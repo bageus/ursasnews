@@ -4,6 +4,15 @@
   "watermark": "SAMPLE DATA · TEST RENDER",
   "ticker": "BULL MARKETS ARE TEMPORARY · BEARS ARE FOREVER · STAY BEARISH ·",
   "voice": {
+    "elevenlabs_voice_id": "y2Y5MeVPm6ZQXK64WUui",
+    "model_id": "eleven_multilingual_v2",
+    "settings": {
+      "stability": 0.27,
+      "similarity_boost": 0.92,
+      "style": 0.32,
+      "use_speaker_boost": true,
+      "speed": 0.96
+    },
     "espeak": "en-us+m3",
     "wpm": 165,
     "pitch": 25
