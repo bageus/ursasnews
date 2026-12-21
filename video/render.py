@@ -78,6 +78,7 @@ def ursas_index(news):
 # ---------------------------------------------------------------- speech
 
 SENTENCE_PAUSE = 0.35
+POSE_FADE = 0.16  # seconds of cross-fade between gesture poses
 
 
 def parse_script(text):
@@ -256,6 +257,7 @@ class Scene:
         self.layers = {}
         self.cache = {}
         self.mouth = {n: load(f'mounth/{n}.webp') for n in ('mounth_close_neitral', *MOUTH_SOFT, *MOUTH_LOUD)}
+        self.mouth_cache = {}
         self.board_window = (70, 360, 950, 762)   # inner picture area of board_news.webp
         self.boards = {'logo': self._board_logo()}
 
@@ -292,30 +294,29 @@ class Scene:
                 self.cache.clear()
             im = self.backwall.copy()
             im.alpha_composite(self.boards[board])
-            up = lambda l: l.crop((0, -breath, SCENE_W, SCENE_H - breath)) if breath else l  # breathing: torso and head rise
+            # breathing lifts torso, head and arms together (moving only the torso opened gaps at the shoulders)
+            up = lambda l, extra=0: l.crop((0, -(breath + extra), SCENE_W, SCENE_H - (breath + extra))) if breath + extra else l
             im.alpha_composite(up(self.body))
             im.alpha_composite(up(self.layer(head)))
             im.alpha_composite(self.table)  # paws lie on the desk, not under it
-            im.alpha_composite(self.layer(larm))
-            r = self.layer(rarm)
-            im.alpha_composite(r.crop((0, -dy, SCENE_W, SCENE_H - dy)) if dy else r)
+            im.alpha_composite(up(self.layer(larm)))
+            im.alpha_composite(up(self.layer(rarm), dy))
             im.alpha_composite(self.fg)
             self.cache[key] = im
         return self.cache[key]
 
     def put_mouth(self, im, name, frame, pos):
-        """Draw one sprite frame trimmed to its pixels: frames sit at different spots inside their
-        100x100 cells, so each is centred horizontally and top-aligned (upper lip) on `pos`."""
-        sheet = self.mouth[name]
-        f = min(frame, sheet.width // 100 - 1)
-        fr = sheet.crop((f * 100, 0, f * 100 + 100, 100))
-        bb = fr.getchannel('A').getbbox()
-        if not bb:
+        """Draw one sprite frame: centred horizontally and top-aligned (upper lip) on `pos`, using the
+        mouth shape itself for alignment, since frames sit at different spots in their 100x100 cells."""
+        key = (name, frame)
+        if key not in self.mouth_cache:
+            sheet = self.mouth[name]
+            f = min(frame, sheet.width // 100 - 1)
+            self.mouth_cache[key] = clean_mouth(sheet.crop((f * 100, 0, f * 100 + 100, 100)))
+        fr, (cx, top) = self.mouth_cache[key]
+        if fr is None:
             return
-        k = MOUTH_SIZE / 100
-        fr = fr.crop(bb)
-        fr = fr.resize((max(1, round(fr.width * k)), max(1, round(fr.height * k))), Image.LANCZOS)
-        im.alpha_composite(fr, (round(pos[0] - fr.width / 2), round(pos[1])))
+        im.alpha_composite(fr, (round(pos[0] - cx), round(pos[1] - top)))
 
 
 # mouth position per head image (scene px); turned heads have their own drawn mouth
@@ -329,6 +330,46 @@ MOUTH_POS = {  # upper-lip anchor of the mouth sprite, per head image (scene px)
 MOUTH_SIZE = 115
 # turned heads have a mouth drawn in; it is painted over so only the sprite shows (no double mouth)
 DRAWN_MOUTH = {h: (x + 8, y + 12) for h, (x, y) in MOUTH_POS.items() if 'head-base' not in h}
+
+
+def components(mask):
+    """Connected pixel groups (8-neighbour) of a small boolean mask, as lists of (y, x)."""
+    h, w = mask.shape
+    seen = np.zeros_like(mask)
+    out = []
+    for y, x in zip(*np.nonzero(mask)):
+        if seen[y, x]:
+            continue
+        seen[y, x] = True
+        stack, px = [(y, x)], []
+        while stack:
+            cy, cx = stack.pop()
+            px.append((cy, cx))
+            for ny in (cy - 1, cy, cy + 1):
+                for nx in (cx - 1, cx, cx + 1):
+                    if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not seen[ny, nx]:
+                        seen[ny, nx] = True
+                        stack.append((ny, nx))
+        out.append(px)
+    return out
+
+
+def clean_mouth(cell):
+    """Remove stray dots from a 100x100 mouth frame, scale it, and return (image, (centre_x, top_y))
+    of the main shape (the chin shine stays but does not move the anchor)."""
+    a = np.array(cell)
+    cs = components(a[..., 3] > 20)
+    if not cs:
+        return None, (0, 0)
+    main = max(cs, key=len)
+    for c in cs:
+        if len(c) < 0.03 * len(main):  # dots, not the shine line under the lips
+            ys, xs = zip(*c)
+            a[list(ys), list(xs), 3] = 0
+    ys, xs = zip(*main)
+    k = MOUTH_SIZE / 100
+    img = Image.fromarray(a).resize((round(100 * k), round(100 * k)), Image.LANCZOS)
+    return img, ((min(xs) + max(xs) + 1) / 2 * k, min(ys) * k)
 
 
 def erase_drawn_mouth(im, center):
@@ -478,7 +519,7 @@ def build_timeline(ep, scene, tmp):
     segs, audio, rate, cursor = [], [], 22050, 0.0
     news_items = [s for s in ep['segments'] if s['type'] == 'news']
     for i, seg in enumerate(ep['segments']):
-        lead = 0.35
+        lead = 1.6 if seg['type'] == 'intro' else 0.35  # intro: let the opening sting play first
         t, pcm_parts, words, events, talk = lead, [np.zeros(int(lead * rate))], [], [], []
         for j, ch in enumerate(parse_script(seg['text'])):
             if ch['text']:
@@ -502,7 +543,7 @@ def build_timeline(ep, scene, tmp):
             if ch['pause_after']:
                 pcm_parts.append(np.zeros(int(ch['pause_after'] * rate))); t += ch['pause_after']
         speech = t - lead
-        tail = 0.6 if seg['type'] == 'news' else 0.35
+        tail = {'news': 0.6, 'outro': 2.6}.get(seg['type'], 0.35)  # outro: room for the closing sting
         dur = lead + speech + tail + (1.4 if seg['type'] == 'news' else 0)  # room for the BEARISH stamp
         board = 'logo'
         if seg['type'] == 'news':
@@ -529,6 +570,35 @@ def build_timeline(ep, scene, tmp):
     return segs, np.concatenate(audio), rate, cursor
 
 
+def soundtrack(segs, voice, rate, music=True):
+    """Voice + music bed ducked under speech + stings and effects at the same moments the picture uses."""
+    import audio as sfx  # video/audio.py
+    n = len(voice)
+    out = voice.copy()
+
+    def add(x, t, gain):
+        i = int(t * rate)
+        if 0 <= i < n:
+            out[i:i + len(x)] += gain * x[:n - i]
+
+    if music:
+        bed = sfx.music_bed(n / rate, rate)[:n]
+        speech = np.convolve(np.abs(voice), np.ones(int(0.3 * rate)) / (0.3 * rate), mode='same')
+        duck = 1 - 0.6 * np.clip(speech / (np.percentile(speech, 90) or 1), 0, 1)  # quieter under the voice
+        out += 0.16 * bed * duck
+    first, last = segs[0], segs[-1]
+    add(sfx.sting(rate), first['start'], 0.55)
+    add(sfx.sting(rate, rising=False), last['start'] + last['lead'] + last['speech'] + 0.2, 0.5)
+    for sg in segs:
+        st, ld, sp = sg['start'], sg['lead'], sg['speech']
+        if sg['seg']['type'] == 'news':
+            add(sfx.whoosh(rate), st + ld + sp * 0.22 - 0.25, 0.35)
+            add(sfx.thud(rate), st + sg['dur'] - 1.9 + 0.3, 0.6)  # stamp lands
+        elif sg['seg'].get('_card'):
+            add(sfx.whoosh(rate), st + ld + sp * 0.25 - 0.25, 0.35)
+    return out / max(1, np.abs(out).max() / 0.98)
+
+
 def render(ep_path, out_path):
     ep = json.loads(Path(ep_path).read_text(encoding='utf-8'))
     ep_dir = Path(ep_path).resolve().parent
@@ -547,10 +617,11 @@ def render(ep_path, out_path):
     level = np.array([np.sqrt(np.mean(audio[int(i * spf):int((i + 1) * spf)] ** 2) + 1e-9) for i in range(nfr)])
     level = level / (np.percentile(level, 98) or 1)
 
+    mix = soundtrack(segs, audio, rate, ep.get('music', True))
     wav = tmp / 'mix.wav'
     with wave.open(str(wav), 'wb') as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
-        w.writeframes((np.clip(audio, -1, 1) * 32767).astype(np.int16).tobytes())
+        w.writeframes((np.clip(mix, -1, 1) * 32767).astype(np.int16).tobytes())
 
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     ff = subprocess.Popen(['ffmpeg', '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24',
@@ -563,6 +634,7 @@ def render(ep_path, out_path):
             'right': ('public/base scene/arm_base_right.webp', 0), 'wiggle': (None, 0)}
     hold = 2.4
     variant, was_open = 'mounth_open_beauty', False
+    last_key, last_img, fade_from, fade_t = None, None, None, 0.0
     ticker = ep.get('ticker', 'BEARS ARE HERE TO STAY')
 
     for fi in range(nfr):
@@ -586,8 +658,18 @@ def render(ep_path, out_path):
 
         speaking = any(a <= lt < b for a, b in sg['talk'])
         dy = int(round(math.sin(t * 2 * math.pi * 4))) * 6 if pose['wiggle'][0] else 0  # scratching
-        breath = -round(1 + math.sin(t * 2 * math.pi / 3.5)) * 3  # 0, -3 or -6 px, one breath every 3.5 s
-        im = scene.compose(sg['board'], pose['head'][0], pose['left'][0], pose['right'][0], dy, breath).copy()
+        breath = -round(1 + math.sin(t * 2 * math.pi / 3.5)) * 2  # 0, -2 or -4 px, one breath every 3.5 s
+        key = (sg['board'], pose['head'][0], pose['left'][0], pose['right'][0])
+        im = scene.compose(*key, dy, breath).copy()
+        if key != last_key:  # pose change: cross-fade instead of popping
+            if last_key and last_key[0] == key[0]:
+                fade_from, fade_t = last_img, t
+            last_key = key
+        if fade_from is not None and t - fade_t < POSE_FADE:
+            im = Image.blend(fade_from, im, (t - fade_t) / POSE_FADE)
+        else:
+            fade_from = None
+        last_img = scene.compose(*key, dy, breath)
         lv = level[fi] if speaking else 0
         mpos = MOUTH_POS.get(pose['head'][0], MOUTH_POS[base_head])
         mpos = (mpos[0], mpos[1] + breath)
