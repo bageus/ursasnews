@@ -6,7 +6,7 @@ Usage: python3 video/render.py video/sample/episode.json -o out/episode.mp4
 Scene layers, gesture commands (*right_arm_mid_welcom, *left_turn_head_mid, ...) and the
 Ursas Index states are the same as in the web MVP (js/app-config.js, app.js).
 """
-import argparse, base64, functools, json, os, urllib.request, math, random, re, subprocess, tempfile, wave
+import argparse, base64, functools, json, os, urllib.request, math, random, re, subprocess, sys, tempfile, urllib.error, wave
 from pathlib import Path
 
 import numpy as np
@@ -31,6 +31,15 @@ def font(size, black=True):
             if p.exists():
                 return ImageFont.truetype(str(p), size)
     return ImageFont.load_default(size)
+
+
+@functools.lru_cache(maxsize=None)
+def media(path):
+    """News screenshot/picture, loaded once and capped at 1000 px wide (inserts are drawn at that width)."""
+    im = Image.open(path).convert('RGBA')
+    if im.width > 1000:
+        im = im.resize((1000, round(im.height * 1000 / im.width)), Image.LANCZOS)
+    return im
 
 
 def load(rel):
@@ -118,9 +127,11 @@ AUTO_GESTURES = ['right_arm_mid_open', 'left_arm_mid', 'right_turn_head_low', 'l
 
 def tts(text, path, voice):
     """Returns (pcm float32, rate, per-character start times or None)."""
-    key = os.environ.get('ELEVENLABS_API_KEY')
-    if key and voice.get('elevenlabs_voice_id'):
-        return tts_elevenlabs(text, voice, key)
+    if voice.get('elevenlabs_voice_id'):
+        try:  # key from ELEVENLABS_API_KEY, or injected by the cloud environment's network secret
+            return tts_elevenlabs(text, voice, os.environ.get('ELEVENLABS_API_KEY'))
+        except urllib.error.HTTPError as e:
+            print(f'ElevenLabs failed ({e.code} {e.read()[:200]!r}), falling back to espeak', file=sys.stderr)
     # fallback without a key: espeak-ng robot voice, timing is estimated from character share
     subprocess.run(['espeak-ng', '-v', voice.get('espeak', 'en-us+m3'), '-s', str(voice.get('wpm', 165)),
                     '-p', str(voice.get('pitch', 30)), '-w', str(path), text], check=True)
@@ -136,7 +147,8 @@ def tts_elevenlabs(text, voice, key):
            f"?output_format=pcm_{rate}")
     body = {'text': text, 'model_id': voice.get('model_id', 'eleven_multilingual_v2'),
             'voice_settings': voice.get('settings', {})}
-    req = urllib.request.Request(url, json.dumps(body).encode(), {'xi-api-key': key, 'Content-Type': 'application/json'})
+    headers = {'Content-Type': 'application/json', **({'xi-api-key': key} if key else {})}
+    req = urllib.request.Request(url, json.dumps(body).encode(), headers)
     with urllib.request.urlopen(req, timeout=120) as r:
         res = json.load(r)
     pcm = np.frombuffer(base64.b64decode(res['audio_base64']), dtype='<i2').astype(np.float32) / 32768
@@ -185,7 +197,7 @@ def cramer_card(w, h, call):
     img = Image.new('RGBA', (w, h), (18, 22, 40, 255))
     d = ImageDraw.Draw(img)
     act, tick = call['action'].upper(), call['ticker'].upper()
-    inv = 'SELL' if act == 'BUY' else 'SELL HARDER'
+    inv = 'SELL' if act in ('BUY', 'LIKES', 'OWN') else 'SELL HARDER'
     d.rectangle((0, 0, w, h * 0.16), fill=(250, 170, 40))
     draw_centered(d, (10, 0, w - 10, h * 0.16), 'INVERSE CRAMER INDEX', 60, (30, 20, 0))
     draw_centered(d, (20, h * 0.2, w - 20, h * 0.42), f'CRAMER: {act} {tick}', 90, (80, 230, 120))
@@ -250,7 +262,11 @@ class Scene:
         b.alpha_composite(self.board_frame)
         x0, y0, x1, y1 = self.board_window
         if picture is not None:
-            b.alpha_composite(cover(picture.convert('RGBA'), x1 - x0, y1 - y0), (x0, y0))
+            pic = picture.convert('RGBA')
+            want = (y1 - y0) / (x1 - x0)
+            if pic.height > pic.width * want:  # tall page screenshot: keep the headline at the top
+                pic = pic.crop((0, 0, pic.width, round(pic.width * want)))
+            b.alpha_composite(cover(pic, x1 - x0, y1 - y0), (x0, y0))
         b.alpha_composite(self.board_head)
         draw_centered(ImageDraw.Draw(b), (130, 195, 894, 335), title.upper(), 60, (255, 246, 207),
                       stroke=3, stroke_fill=(120, 69, 0), lines_max=2)
@@ -386,12 +402,17 @@ def blit(frame, img, x, y):
         frame.alpha_composite(img.crop(box), (max(0, x), max(0, y)))
 
 
+_BG = {}  # blurred backdrop per insert image
+
+
 def fullscreen_insert(frame, img, t, dur, mode):
     """News-style insert: quick zoom-in entry, then pan down the screenshot (fly-over) or Ken Burns."""
-    img = img.convert('RGBA')
-    bg = cover(img, OUT_W, OUT_H).filter(ImageFilter.GaussianBlur(30))
-    frame.alpha_composite(bg)
-    frame.alpha_composite(Image.new('RGBA', (OUT_W, OUT_H), (0, 0, 0, 120)))
+    img = img if img.mode == 'RGBA' else img.convert('RGBA')
+    if id(img) not in _BG:
+        bg = cover(img, OUT_W, OUT_H).filter(ImageFilter.GaussianBlur(30))
+        bg.alpha_composite(Image.new('RGBA', (OUT_W, OUT_H), (0, 0, 0, 120)))
+        _BG[id(img)] = bg
+    frame.alpha_composite(_BG[id(img)])
     k = t / dur
     if mode == 'scroll':     # fly-over down the page screenshot
         w = 1000
@@ -448,17 +469,19 @@ def build_timeline(ep, scene, tmp):
         if seg['type'] == 'news':
             pic = seg.get('image') or seg.get('screenshot')
             board = f'news{i}'
-            scene.add_board(board, seg['title'], Image.open(ROOT / pic) if pic else None)
+            scene.add_board(board, seg['title'], media(pic) if pic else None)
         elif seg['type'] == 'cramer':
             board = f'cramer{i}'
             seg['_card'] = cramer_card(880, 1000, seg['call'])
-            scene.add_board(board, 'Inverse Cramer', seg['_card'])
+            scene.add_board(board, 'Inverse Cramer', None)  # the card itself is shown full screen
         elif seg['type'] == 'index':
             score = seg.get('score', ursas_index(news_items))
+            if 'score' not in seg and 'fear_greed' in seg:  # blend news mood with market fear (0 = extreme fear)
+                score = round((score + 100 - seg['fear_greed']) / 2)
             seg['score'] = score
             seg['_card'] = index_card(880, 1000, score)
             board = f'index{i}'
-            scene.add_board(board, 'Ursas Index', seg['_card'])
+            scene.add_board(board, 'Ursas Index', None)
         segs.append(dict(seg=seg, start=cursor, dur=dur, lead=lead, speech=speech, words=words,
                          events=events, talk=talk, board=board))
         pcm_parts.append(np.zeros(int((dur - t) * rate)))
@@ -473,7 +496,7 @@ def render(ep_path, out_path):
     for s in ep['segments']:  # paths in the episode are relative to the episode file
         for k in ('image', 'screenshot'):
             if s.get(k):
-                s[k] = str((ep_dir / s[k]).relative_to(ROOT))
+                s[k] = str(ep_dir / s[k])
     random.seed(ep.get('seed', 1))
     scene = Scene()
     tmp = Path(tempfile.mkdtemp())
@@ -550,9 +573,9 @@ def render(ep_path, out_path):
         elif seg['type'] == 'news':
             a, b, c = sg['lead'] + sg['speech'] * 0.22, sg['lead'] + sg['speech'] * 0.55, sg['lead'] + sg['speech'] * 0.8
             if seg.get('screenshot') and a <= lt < b:
-                fullscreen_insert(frame, Image.open(ROOT / seg['screenshot']), lt - a, b - a, 'scroll')
+                fullscreen_insert(frame, media(seg['screenshot']), lt - a, b - a, 'scroll')
             elif seg.get('image') and b <= lt < c:
-                fullscreen_insert(frame, Image.open(ROOT / seg['image']), lt - b, c - b, 'kenburns')
+                fullscreen_insert(frame, media(seg['image']), lt - b, c - b, 'kenburns')
             lower_third(frame, seg['source'], lt)
             if lt > sg['dur'] - 1.9:
                 stamp(frame, lt - (sg['dur'] - 1.9), seg.get('verdict', 'BEARISH CONFIRMED'))
