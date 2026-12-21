@@ -1,4 +1,4 @@
-"""Procedural news music bed and sound effects (no third-party audio, so no licensing questions)."""
+"""Procedural news theme, stingers and sound effects (no third-party audio, so no licensing questions)."""
 import numpy as np
 
 A4 = 440.0
@@ -21,52 +21,88 @@ def saw(freq, n, rate):
 
 
 def lowpass(x, alpha):
-    # one-pole low-pass, alpha in (0, 1]; vectorised via cumulative filter is not exact, so loop on a downsampled copy
-    y = np.empty_like(x)
-    acc = 0.0
-    for i, v in enumerate(x):
-        acc += alpha * (v - acc)
-        y[i] = acc
-    return y
+    """One-pole low-pass, alpha in (0, 1]."""
+    from scipy.signal import lfilter
+    return lfilter([alpha], [1, alpha - 1], x)
 
 
-def music_bed(seconds, rate, bpm=96):
-    """Tense minor loop: Am - F - Dm - E pad, soft kick on every beat, ticking hats on eighths."""
-    n = int(seconds * rate)
-    out = np.zeros(n)
+def reverb(x, rate, tail=0.7, mix=0.25):
+    from scipy.signal import fftconvolve
+    t = np.arange(int(tail * 3 * rate)) / rate
+    ir = np.random.default_rng(11).uniform(-1, 1, len(t)) * np.exp(-t / tail * 3)
+    wet = fftconvolve(x, lowpass(ir, 0.3))[:len(x)]
+    return x + mix * wet / (np.abs(wet).max() or 1) * np.abs(x).max()
+
+
+def brass(semis, n, rate, swell=0.06, decay=0.9):
+    """Detuned saw stack with a quick swell: the bold chord stab of a TV news package."""
+    t = np.arange(n) / rate
+    x = sum(saw(note(s) * d, n, rate) for s in semis for d in (0.996, 1.0, 1.004))
+    x = lowpass(x, 0.18) * np.minimum(1, t / swell) * np.exp(-t / decay)
+    return x / len(semis)
+
+
+def bell(semi, n, rate):
+    t = np.arange(n) / rate
+    f = note(semi)
+    return (np.sin(2 * np.pi * f * t) + 0.35 * np.sin(2 * np.pi * 3 * f * t) * np.exp(-t * 6)) * np.exp(-t * 3)
+
+
+def timpani(n, rate):
+    t = np.arange(n) / rate
+    x = np.sin(2 * np.pi * (62 + 30 * np.exp(-t * 20)) * t) * np.exp(-t * 4)
+    return x + np.random.default_rng(5).uniform(-1, 1, n) * np.exp(-t * 60) * 0.3
+
+
+def _put(out, x, t, rate, gain=1.0):
+    i = int(t * rate)
+    if 0 <= i < len(out):
+        out[i:i + len(x)] += gain * x[:len(out) - i]
+
+
+# D minor news drama: Dm - Bb - C - A, then the big final hit
+_CHORDS = [(-7, -4, 0), (-11, -7, -4), (-9, -5, -2), (-12, -8, -5)]
+_MELODY = [5, 8, 12, 8, 1, 5, 8, 5, 3, 7, 10, 7, 0, 4, 7, 12]  # semis above A4 range, 8ths, one 4-note figure a bar
+
+
+def news_theme(rate, bars=4, bpm=120):
+    """Opening/closing theme (~bars*2 s + 2.5 s tail): 16th pulse, timpani, brass stabs, bell arpeggio, final hit.
+    Returns (audio, time of the final hit in s)."""
     beat = 60 / bpm
-    bar = beat * 4
-    chords = [[-12, -9, -5], [-16, -12, -9], [-19, -16, -12], [-17, -13, -10]]  # Am F Dm E (below A4)
-    t_bar = 0.0
-    k = 0
-    while t_bar < seconds:
-        i0, ln = int(t_bar * rate), int(bar * rate)
-        seg = np.zeros(ln)
-        for s in chords[k % 4]:
-            seg += 0.18 * saw(note(s), ln, rate) + 0.12 * np.sin(2 * np.pi * note(s - 12) * np.arange(ln) / rate)
-        seg *= np.minimum(1, np.arange(ln) / (0.3 * rate)) * np.minimum(1, (ln - np.arange(ln)) / (0.3 * rate))
-        end = min(n, i0 + ln)
-        out[i0:end] += seg[:end - i0]
-        t_bar += bar
-        k += 1
-    out = lowpass(out, 0.06)  # soften the saw pad
-    tb = 0.0
-    j = 0
-    while tb < seconds:  # drums
-        i = int(tb * rate)
-        kl = int(0.25 * rate)
-        tt = np.arange(kl) / rate
-        kick = np.sin(2 * np.pi * (50 + 60 * np.exp(-tt * 30)) * tt) * np.exp(-tt * 12) * 0.9
-        out[i:i + kl] += kick[:max(0, min(kl, n - i))]
-        for h in (0, beat / 2):
-            hi = int((tb + h) * rate)
-            hl = int(0.04 * rate)
-            hat = np.random.default_rng(j).uniform(-1, 1, hl) * np.exp(-np.arange(hl) / rate * 90) * 0.12
-            hat = hat - lowpass(hat, 0.3)
-            out[hi:hi + hl] += hat[:max(0, min(hl, n - hi))]
-            j += 1
-        tb += beat
-    return out / (np.abs(out).max() or 1)
+    hit_t = bars * 4 * beat
+    out = np.zeros(int((hit_t + 3) * rate))
+    for b in range(bars):
+        t0 = b * 4 * beat
+        ch = _CHORDS[b % 4]
+        _put(out, brass([c - 12 for c in ch] + [ch[0]], int(4 * beat * rate), rate), t0, rate, 0.8)
+        _put(out, timpani(int(1.2 * rate), rate), t0, rate, 0.9)
+        for k in range(16):  # pulse
+            ln = int(0.12 * rate)
+            pl = lowpass(saw(note(ch[0] - 24), ln, rate), 0.25) * env(ln, rate, 0.002, 0.05)
+            _put(out, pl, t0 + k * beat / 4, rate, 0.5 if k % 4 else 0.8)
+        for k in range(4):
+            _put(out, bell(_MELODY[(b * 4 + k) % 16], int(0.8 * rate), rate), t0 + (k * 2 + 1) * beat / 2, rate, 0.35)
+    for k in range(8):  # timpani roll into the hit
+        _put(out, timpani(int(0.4 * rate), rate), hit_t - beat + k * beat / 8, rate, 0.25 + 0.06 * k)
+    _put(out, brass([-19, -12, -7, -4, 0], int(2.8 * rate), rate, 0.02, 1.0), hit_t, rate, 1.6)
+    _put(out, timpani(int(2 * rate), rate), hit_t, rate, 1.2)
+    out = reverb(out, rate)
+    return out / np.abs(out).max(), hit_t
+
+
+def bumper(rate, bpm=120):
+    """Short 'next story' stinger (~2.6 s): one bar of rising pulse into a brass hit. Returns (audio, hit time)."""
+    beat = 60 / bpm
+    hit_t = 2 * beat
+    out = np.zeros(int((hit_t + 1.8) * rate))
+    for k in range(8):
+        ln = int(0.12 * rate)
+        pl = lowpass(saw(note(-31 + (k // 4) * 2), ln, rate), 0.25) * env(ln, rate, 0.002, 0.05)
+        _put(out, pl, k * beat / 4, rate, 0.3 + 0.07 * k)
+    _put(out, brass([-19, -12, -7, -3], int(1.6 * rate), rate, 0.02, 0.5), hit_t, rate, 1.2)
+    _put(out, timpani(int(1.2 * rate), rate), hit_t, rate, 1.0)
+    out = reverb(out, rate, 0.5)
+    return out / np.abs(out).max(), hit_t
 
 
 def whoosh(rate, seconds=0.6):
@@ -102,6 +138,6 @@ def sting(rate, rising=True):
 
 if __name__ == '__main__':  # self-check: shapes and no clipping
     r = 22050
-    for x in (music_bed(5, r), whoosh(r), thud(r), sting(r), sting(r, False)):
+    for x in (whoosh(r), thud(r), sting(r), sting(r, False), news_theme(r)[0], bumper(r)[0]):
         assert x.ndim == 1 and len(x) > 0 and np.abs(x).max() <= 1.0001
     print('ok')

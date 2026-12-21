@@ -6,6 +6,7 @@ Usage: python3 video/render.py video/sample/episode.json -o out/episode.mp4
 Scene layers, gesture commands (*right_arm_mid_welcom, *left_turn_head_mid, ...) and the
 Ursas Index states are the same as in the web MVP (js/app-config.js, app.js).
 """
+from scipy import ndimage
 import argparse, base64, functools, json, os, urllib.request, math, random, re, subprocess, sys, tempfile, urllib.error, wave
 from pathlib import Path
 
@@ -39,11 +40,32 @@ def media(path):
     im = Image.open(path).convert('RGBA')
     if im.width > 1000:
         im = im.resize((1000, round(im.height * 1000 / im.width)), Image.LANCZOS)
-    return im
+    g = np.array(im.convert('L'), dtype=np.int16)
+    # rows that are one flat colour bar a thin border: empty page space (ad slots, lazy images)
+    blank = (np.abs(g - np.median(g, 1, keepdims=True)) > 12).sum(1) < g.shape[1] // 100
+    keep = np.ones(len(g), bool)
+    run = 0
+    for y, b in enumerate(blank):  # squeeze every empty run to 40 px so the fly-over shows text, not white
+        run = run + 1 if b else 0
+        keep[y] = run <= 40
+    return im if keep.all() else Image.fromarray(np.array(im)[keep])
 
 
 def load(rel):
     return Image.open(PUB / rel).convert('RGBA')
+
+
+def despeckle(im, keep=0.01):
+    """Drop the cut-out debris around a layer: specks under `keep` of the largest piece and near-invisible
+    alpha haze, which shows up as dots and smudges once the camera zooms in."""
+    a = np.array(im)
+    alpha = a[..., 3]
+    alpha[alpha <= 8] = 0
+    lab, n = ndimage.label(alpha > 0, structure=np.ones((3, 3)))
+    if n > 1:
+        sizes = ndimage.sum_labels(np.ones_like(alpha), lab, range(1, n + 1))
+        alpha[np.isin(lab, 1 + np.nonzero(sizes < sizes.max() * keep)[0])] = 0
+    return Image.fromarray(a)
 
 
 def command_asset_map():
@@ -77,8 +99,7 @@ def ursas_index(news):
 
 # ---------------------------------------------------------------- speech
 
-SENTENCE_PAUSE = 0.35
-POSE_FADE = 0.16  # seconds of cross-fade between gesture poses
+SENTENCE_PAUSE = 0.25
 
 
 def parse_script(text):
@@ -245,15 +266,15 @@ def index_card(w, h, score):
 class Scene:
     def __init__(self):
         self.amap = command_asset_map()
-        self.backwall = load('base scene/backwall.webp')
+        self.backwall = load('base scene/backwall.webp').filter(ImageFilter.GaussianBlur(2.5))  # studio depth of field; also hides the smeared blocks in the skyline art
         self.board_logo = load('base scene/board_head_ursas.webp')
         self.board_head = load('base scene/board_head_empty.webp')
         self.board_frame = load('base scene/board_news.webp')
-        self.body = load('base scene/body-shirt.webp')
+        self.body = despeckle(load('base scene/body-shirt.webp'))
         self.table = load('base scene/table.webp')
         self.fg = Image.new('RGBA', (SCENE_W, SCENE_H))
         for n in ('micphone', 'cap'):
-            self.fg.alpha_composite(load(f'base scene/{n}.webp'))
+            self.fg.alpha_composite(despeckle(load(f'base scene/{n}.webp')))
         self.layers = {}
         self.cache = {}
         self.mouth = {n: load(f'mounth/{n}.webp') for n in ('mounth_close_neitral', *MOUTH_SOFT, *MOUTH_LOUD)}
@@ -263,9 +284,21 @@ class Scene:
 
     def layer(self, rel):
         if rel not in self.layers:  # rel is repo-relative, as in commandAssetMap
-            im = Image.open(ROOT / rel).convert('RGBA')
+            im = despeckle(Image.open(ROOT / rel).convert('RGBA'))
+            if rel.startswith('public/arm/'):
+                im = self._tuck_sleeve(im)
             self.layers[rel] = erase_drawn_mouth(im, DRAWN_MOUTH[rel]) if rel in DRAWN_MOUTH else im
         return self.layers[rel]
+
+    def _tuck_sleeve(self, im):
+        """Raised arms end in a sleeve stub that pokes over the desk edge as a grey step; cut the stub at the
+        desk so the sleeve goes behind it. Arms whose paw rests on the desk overlap it a lot and stay whole."""
+        a = np.array(im)
+        table = np.array(self.table)[..., 3]
+        if ((a[..., 3] > 128) & (table > 128)).sum() > 4000:
+            return im
+        a[..., 3] = (a[..., 3].astype(np.uint16) * (255 - table) // 255).astype(np.uint8)
+        return Image.fromarray(a)
 
     def _board_logo(self):
         b = Image.new('RGBA', (SCENE_W, SCENE_H))
@@ -581,14 +614,23 @@ def soundtrack(segs, voice, rate, music=True):
         if 0 <= i < n:
             out[i:i + len(x)] += gain * x[:n - i]
 
-    if music:
-        bed = sfx.music_bed(n / rate, rate)[:n]
-        speech = np.convolve(np.abs(voice), np.ones(int(0.3 * rate)) / (0.3 * rate), mode='same')
-        duck = 1 - 0.6 * np.clip(speech / (np.percentile(speech, 90) or 1), 0, 1)  # quieter under the voice
-        out += 0.16 * bed * duck
-    first, last = segs[0], segs[-1]
-    add(sfx.sting(rate), first['start'], 0.55)
-    add(sfx.sting(rate, rising=False), last['start'] + last['lead'] + last['speech'] + 0.2, 0.5)
+    speech = np.convolve(np.abs(voice), np.ones(int(0.3 * rate)) / (0.3 * rate), mode='same')
+    duck = 1 - 0.75 * np.clip(speech / (np.percentile(speech, 90) or 1), 0, 1)  # music steps back under the voice
+    last = segs[-1]
+    if music:  # news-package music only at the edges and between stories, not under the whole show
+        theme, hit = sfx.news_theme(rate)
+        fade = np.ones(len(theme))
+        fade[int((hit - 0.5) * rate):] = 0  # opening: the theme runs under the greeting, its final hit is not used
+        fade = np.convolve(fade, np.ones(int(0.8 * rate)) / (0.8 * rate), mode='same')
+        bed = np.zeros(n)
+        bed[:min(n, len(theme))] = (theme * fade)[:n]
+        end_t = last['start'] + last['lead'] + last['speech'] + 0.3  # closing: the final hit lands as he finishes
+        i = int((end_t - hit) * rate)
+        bed[max(0, i):i + len(theme)] += theme[max(0, -i):n - i] if i < n else 0
+        out += 0.3 * bed * duck
+        bump, bhit = sfx.bumper(rate)
+        for sg in segs[1:-1]:  # stinger on each 'next story' and card change
+            add(bump, sg['start'] - bhit + 0.15, 0.22)
     for sg in segs:
         st, ld, sp = sg['start'], sg['lead'], sg['speech']
         if sg['seg']['type'] == 'news':
@@ -634,7 +676,6 @@ def render(ep_path, out_path):
             'right': ('public/base scene/arm_base_right.webp', 0), 'wiggle': (None, 0)}
     hold = 2.4
     variant, was_open = 'mounth_open_beauty', False
-    last_key, last_img, fade_from, fade_t = None, None, None, 0.0
     ticker = ep.get('ticker', 'BEARS ARE HERE TO STAY')
 
     for fi in range(nfr):
@@ -661,15 +702,6 @@ def render(ep_path, out_path):
         breath = -round(1 + math.sin(t * 2 * math.pi / 3.5)) * 2  # 0, -2 or -4 px, one breath every 3.5 s
         key = (sg['board'], pose['head'][0], pose['left'][0], pose['right'][0])
         im = scene.compose(*key, dy, breath).copy()
-        if key != last_key:  # pose change: cross-fade instead of popping
-            if last_key and last_key[0] == key[0]:
-                fade_from, fade_t = last_img, t
-            last_key = key
-        if fade_from is not None and t - fade_t < POSE_FADE:
-            im = Image.blend(fade_from, im, (t - fade_t) / POSE_FADE)
-        else:
-            fade_from = None
-        last_img = scene.compose(*key, dy, breath)
         lv = level[fi] if speaking else 0
         mpos = MOUTH_POS.get(pose['head'][0], MOUTH_POS[base_head])
         mpos = (mpos[0], mpos[1] + breath)
