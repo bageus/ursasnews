@@ -77,7 +77,7 @@ def ursas_index(news):
 
 # ---------------------------------------------------------------- speech
 
-SENTENCE_PAUSE = 0.4
+SENTENCE_PAUSE = 0.35
 
 
 def parse_script(text):
@@ -131,6 +131,7 @@ ACTIONS = {
     'think': [('head', 'public/head/head_left_mid_turn.webp'), ('right', 'public/arm/arm_right_high_head.webp')],
 }
 # mild gestures added automatically when a long stretch of speech has none
+AUTO_GESTURE_CHANCE = 0.45  # per sentence without a scripted gesture: lively, not twitchy
 AUTO_GESTURES = ['right_arm_mid_open', 'left_arm_mid', 'right_turn_head_low', 'left_turn_head_mid',
                  'right_arm_low_open', 'right_tilt_head_low', 'finger_show']
 
@@ -248,8 +249,9 @@ class Scene:
         self.board_head = load('base scene/board_head_empty.webp')
         self.board_frame = load('base scene/board_news.webp')
         self.body = load('base scene/body-shirt.webp')
+        self.table = load('base scene/table.webp')
         self.fg = Image.new('RGBA', (SCENE_W, SCENE_H))
-        for n in ('table', 'micphone', 'cap'):
+        for n in ('micphone', 'cap'):
             self.fg.alpha_composite(load(f'base scene/{n}.webp'))
         self.layers = {}
         self.cache = {}
@@ -283,15 +285,17 @@ class Scene:
                       stroke=3, stroke_fill=(120, 69, 0), lines_max=2)
         self.boards[key] = b
 
-    def compose(self, board, head, larm, rarm, dy=0):
-        key = (board, head, larm, rarm, dy)
+    def compose(self, board, head, larm, rarm, dy=0, breath=0):
+        key = (board, head, larm, rarm, dy, breath)
         if key not in self.cache:
-            if len(self.cache) > 64:
+            if len(self.cache) > 256:
                 self.cache.clear()
             im = self.backwall.copy()
             im.alpha_composite(self.boards[board])
-            im.alpha_composite(self.body)
-            im.alpha_composite(self.layer(head))
+            up = lambda l: l.crop((0, -breath, SCENE_W, SCENE_H - breath)) if breath else l  # breathing: torso and head rise
+            im.alpha_composite(up(self.body))
+            im.alpha_composite(up(self.layer(head)))
+            im.alpha_composite(self.table)  # paws lie on the desk, not under it
             im.alpha_composite(self.layer(larm))
             r = self.layer(rarm)
             im.alpha_composite(r.crop((0, -dy, SCENE_W, SCENE_H - dy)) if dy else r)
@@ -299,29 +303,37 @@ class Scene:
             self.cache[key] = im
         return self.cache[key]
 
-    def mouth_sprite(self, name, frame, size=None):
+    def put_mouth(self, im, name, frame, pos):
+        """Draw one sprite frame trimmed to its pixels: frames sit at different spots inside their
+        100x100 cells, so each is centred horizontally and top-aligned (upper lip) on `pos`."""
         sheet = self.mouth[name]
-        n = sheet.width // 100
-        fr = sheet.crop((min(frame, n - 1) * 100, 0, min(frame, n - 1) * 100 + 100, 100))
-        return fr.resize((size or MOUTH_SIZE, size or MOUTH_SIZE), Image.LANCZOS)
+        f = min(frame, sheet.width // 100 - 1)
+        fr = sheet.crop((f * 100, 0, f * 100 + 100, 100))
+        bb = fr.getchannel('A').getbbox()
+        if not bb:
+            return
+        k = MOUTH_SIZE / 100
+        fr = fr.crop(bb)
+        fr = fr.resize((max(1, round(fr.width * k)), max(1, round(fr.height * k))), Image.LANCZOS)
+        im.alpha_composite(fr, (round(pos[0] - fr.width / 2), round(pos[1])))
 
 
 # mouth position per head image (scene px); turned heads have their own drawn mouth
-MOUTH_POS = {  # where the mouth sprite is centred, per head image (scene px)
-    'public/base scene/head-base.webp': (560, 708),
-    'public/head/head_left_mid_turn.webp': (603, 696),
-    'public/head/head_right_low_turn.webp': (517, 692),
-    'public/head/head_right_high_turn.webp': (397, 696),
-    'public/head/head_right_low_tilt.webp': (507, 686),
+MOUTH_POS = {  # upper-lip anchor of the mouth sprite, per head image (scene px)
+    'public/base scene/head-base.webp': (552, 680),
+    'public/head/head_left_mid_turn.webp': (595, 668),
+    'public/head/head_right_low_turn.webp': (509, 664),
+    'public/head/head_right_high_turn.webp': (389, 668),
+    'public/head/head_right_low_tilt.webp': (499, 664),
 }
 MOUTH_SIZE = 115
 # turned heads have a mouth drawn in; it is painted over so only the sprite shows (no double mouth)
-DRAWN_MOUTH = {h: (x, y - 16) for h, (x, y) in MOUTH_POS.items() if 'head-base' not in h}
+DRAWN_MOUTH = {h: (x + 8, y + 12) for h, (x, y) in MOUTH_POS.items() if 'head-base' not in h}
 
 
 def erase_drawn_mouth(im, center):
     x, y = center
-    rx, ry = 78, 30
+    rx, ry = 95, 30
     patch = im.crop((x - 30, y + ry + 6, x + 30, y + ry + 26)).convert('RGB')  # chin fur just below the mouth
     fur = tuple(int(np.median(np.asarray(patch)[..., c])) for c in range(3))
     mask = Image.new('L', im.size)
@@ -470,7 +482,8 @@ def build_timeline(ep, scene, tmp):
         t, pcm_parts, words, events, talk = lead, [np.zeros(int(lead * rate))], [], [], []
         for j, ch in enumerate(parse_script(seg['text'])):
             if ch['text']:
-                pcm, rate, starts = tts(ch['text'], tmp / f'seg{i}_{j}.wav', voice)
+                pcm, rate, starts = tts(ch['text'], tmp / f'seg{i}_{j}.wav', {**voice, **seg.get('voice', {}),
+                                        'settings': {**voice.get('settings', {}), **seg.get('voice', {}).get('settings', {})}})
                 d = len(pcm) / rate
                 n = max(1, len(ch['text']))
 
@@ -480,8 +493,8 @@ def build_timeline(ep, scene, tmp):
                 for w in ch['text'].split():
                     words.append((w, t + at(pos), t + at(pos + len(w)))); pos += len(w) + 1
                 cmds = ch['cmds']
-                if not cmds and d > 4:
-                    cmds = [(n // 2, random.choice(AUTO_GESTURES))]
+                if not cmds and (d > 4 or random.random() < AUTO_GESTURE_CHANCE):
+                    cmds = [(n // 3, random.choice(AUTO_GESTURES))]
                 events += [(cursor + t + at(p), c) for p, c in cmds]
                 talk.append((t, t + d))
                 pcm_parts.append(pcm); t += d
@@ -573,19 +586,19 @@ def render(ep_path, out_path):
 
         speaking = any(a <= lt < b for a, b in sg['talk'])
         dy = int(round(math.sin(t * 2 * math.pi * 4))) * 6 if pose['wiggle'][0] else 0  # scratching
-        im = scene.compose(sg['board'], pose['head'][0], pose['left'][0], pose['right'][0], dy).copy()
+        breath = -round(1 + math.sin(t * 2 * math.pi / 3.5)) * 3  # 0, -3 or -6 px, one breath every 3.5 s
+        im = scene.compose(sg['board'], pose['head'][0], pose['left'][0], pose['right'][0], dy, breath).copy()
         lv = level[fi] if speaking else 0
         mpos = MOUTH_POS.get(pose['head'][0], MOUTH_POS[base_head])
+        mpos = (mpos[0], mpos[1] + breath)
         if lv > 0.18:
             if not was_open:
                 variant = random.choice(MOUTH_SOFT if lv < 0.5 else MOUTH_LOUD)
             n = scene.mouth[variant].width // 100
-            sp = scene.mouth_sprite(variant, int((1 - min(lv, 1)) * (n - 1)))
-            im.alpha_composite(sp, (mpos[0] - sp.width // 2, mpos[1] - sp.height // 2))
+            scene.put_mouth(im, variant, int((1 - min(lv, 1)) * (n - 1)), mpos)
             was_open = True
         else:  # closed sprite on every head: drawn mouths are erased
-            sp = scene.mouth_sprite('mounth_close_neitral', 0)
-            im.alpha_composite(sp, (mpos[0] - sp.width // 2, mpos[1] - sp.height // 2))
+            scene.put_mouth(im, 'mounth_close_neitral', 0, mpos)
             was_open = False
 
         cam = seg.get('camera') or ('slow_push' if seg['type'] == 'news' else 'static')
